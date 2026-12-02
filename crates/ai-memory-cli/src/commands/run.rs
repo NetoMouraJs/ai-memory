@@ -171,6 +171,14 @@ pub(crate) struct ExecutableSearch<'a> {
     extensions: Option<&'a OsStr>,
 }
 
+impl<'a> ExecutableSearch<'a> {
+    /// Search over an explicit `PATH` and `PATHEXT`, for callers that hold
+    /// the captured process environment rather than an [`EffectiveEnv`].
+    pub(crate) fn new(path: Option<&'a OsStr>, extensions: Option<&'a OsStr>) -> Self {
+        Self { path, extensions }
+    }
+}
+
 const AUTO_HARNESSES: [ManagedHarness; 9] = [
     ManagedHarness::Claude,
     ManagedHarness::Codex,
@@ -608,6 +616,7 @@ const fn run_harness_choice(harness: ManagedHarness) -> RunHarnessChoice {
         ManagedHarness::Grok => RunHarnessChoice::Grok,
         ManagedHarness::Antigravity => RunHarnessChoice::Antigravity,
         ManagedHarness::Copilot => RunHarnessChoice::Copilot,
+        ManagedHarness::Gemini => RunHarnessChoice::Gemini,
     }
 }
 
@@ -905,6 +914,15 @@ async fn run_once_with_wiring(
         )
         .await;
     }
+    let (legacy_repo_fingerprint, legacy_worktree_fingerprint) = repository
+        .legacy_fingerprints
+        .as_ref()
+        .map_or((None, None), |legacy| {
+            (
+                Some(legacy.repo_fingerprint.clone()),
+                Some(legacy.worktree_fingerprint.clone()),
+            )
+        });
     let mut prepare = PrepareManagedRunRequest {
         project_id,
         workspace: workspace.clone(),
@@ -916,12 +934,15 @@ async fn run_once_with_wiring(
         cwd: repository.cwd.to_string_lossy().into_owned(),
         repo_fingerprint: repository.repo_fingerprint.clone(),
         worktree_fingerprint: repository.worktree_fingerprint.clone(),
+        legacy_repo_fingerprint,
+        legacy_worktree_fingerprint,
         agent: provisional_harness.agent_kind(),
         automatic_harness,
         available_agents: unique_auto_agents(&auto_candidates),
         workstream: args.workstream,
         new_workstream: args.new_workstream,
         force_unlock,
+        fresh: force_fresh,
         lease_owner: lease_owner(),
         repository_identity: project_id
             .is_none()
@@ -979,7 +1000,7 @@ async fn run_once_with_wiring(
         Ok(prepared) => prepared,
         Err(error) => {
             interrupt_task.abort();
-            return Err(error);
+            return Err(crate::http_client::diagnose_launch_error(&endpoint, error).await);
         }
     };
     if or_new {
@@ -5066,7 +5087,7 @@ async fn claude_background_attach_id(
 /// to spawn with "program not found". Resolving to the concrete file keeps the
 /// availability check and the launch agreeing on one answer, and lets the
 /// launch use a path that works.
-pub(super) fn resolve_program(
+pub(crate) fn resolve_program(
     program: &OsStr,
     search: ExecutableSearch<'_>,
 ) -> Option<std::path::PathBuf> {
@@ -5271,6 +5292,7 @@ fn previous_harness_candidates(agent: AgentKind) -> &'static [ManagedHarness] {
         AgentKind::Grok => &[ManagedHarness::Grok],
         AgentKind::AntigravityCli => &[ManagedHarness::Antigravity],
         AgentKind::CopilotCli => &[ManagedHarness::Copilot],
+        AgentKind::GeminiCli => &[ManagedHarness::Gemini],
         _ => &[],
     }
 }
@@ -6318,6 +6340,7 @@ const fn managed_harness(choice: RunHarnessChoice) -> ManagedHarness {
         RunHarnessChoice::Grok => ManagedHarness::Grok,
         RunHarnessChoice::Antigravity => ManagedHarness::Antigravity,
         RunHarnessChoice::Copilot => ManagedHarness::Copilot,
+        RunHarnessChoice::Gemini => ManagedHarness::Gemini,
     }
 }
 
@@ -6343,6 +6366,7 @@ const fn managed_harness_from_agent(agent: AgentKind) -> Option<ManagedHarness> 
         AgentKind::Grok => Some(ManagedHarness::Grok),
         AgentKind::AntigravityCli => Some(ManagedHarness::Antigravity),
         AgentKind::CopilotCli => Some(ManagedHarness::Copilot),
+        AgentKind::GeminiCli => Some(ManagedHarness::Gemini),
         _ => None,
     }
 }
@@ -6367,6 +6391,7 @@ pub(crate) fn harness_from_journal_name(name: &str) -> Option<ManagedHarness> {
         "grok" => Some(ManagedHarness::Grok),
         "antigravity" => Some(ManagedHarness::Antigravity),
         "copilot" => Some(ManagedHarness::Copilot),
+        "gemini" => Some(ManagedHarness::Gemini),
         _ => None,
     }
 }
@@ -6425,6 +6450,7 @@ mod tests {
         ManagedHarness::Grok,
         ManagedHarness::Antigravity,
         ManagedHarness::Copilot,
+        ManagedHarness::Gemini,
     ];
 
     /// The exact spelling `append_journal_entry` records for each harness,
@@ -6448,6 +6474,7 @@ mod tests {
             ManagedHarness::Grok => "grok",
             ManagedHarness::Antigravity => "antigravity",
             ManagedHarness::Copilot => "copilot",
+            ManagedHarness::Gemini => "gemini",
         }
     }
 
@@ -8628,12 +8655,15 @@ mod tests {
             cwd: "/tmp/project".into(),
             repo_fingerprint: "repo".into(),
             worktree_fingerprint: "worktree".into(),
+            legacy_repo_fingerprint: None,
+            legacy_worktree_fingerprint: None,
             agent: AgentKind::Codex,
             automatic_harness: false,
             available_agents: Vec::new(),
             workstream: None,
             new_workstream: None,
             force_unlock: false,
+            fresh: false,
             lease_owner: "workstation:43".into(),
             repository_identity: None,
         };
@@ -9111,12 +9141,15 @@ mod tests {
             cwd: "/tmp/project".into(),
             repo_fingerprint: "repo".into(),
             worktree_fingerprint: "worktree".into(),
+            legacy_repo_fingerprint: None,
+            legacy_worktree_fingerprint: None,
             agent: AgentKind::ClaudeCode,
             automatic_harness: false,
             available_agents: Vec::new(),
             workstream: None,
             new_workstream: None,
             force_unlock: false,
+            fresh: false,
             lease_owner: "workstation:43".into(),
             repository_identity: None,
         }
@@ -9620,6 +9653,35 @@ mod tests {
         assert_eq!(
             managed_harness_from_agent(AgentKind::CopilotCli),
             Some(ManagedHarness::Copilot)
+        );
+    }
+
+    #[test]
+    fn gemini_aliases_select_the_managed_adapter() {
+        for name in ["gemini", "gemini-cli"] {
+            let cli = Cli::try_parse_from([
+                OsStr::new("ai-memory"),
+                OsStr::new("run"),
+                OsStr::new(name),
+                OsStr::new("--model"),
+                OsStr::new("gemini-2.5-pro"),
+            ])
+            .unwrap();
+            let CliCommand::Run(args) = cli.command else {
+                panic!("expected run command");
+            };
+            let choice = args.harness.expect("explicit harness");
+            assert_eq!(choice, crate::cli::RunHarnessChoice::Gemini, "{name}");
+            assert_eq!(managed_harness(choice), ManagedHarness::Gemini);
+            assert_eq!(run_harness_choice(ManagedHarness::Gemini), choice);
+            assert_eq!(
+                args.native_args,
+                ["--model", "gemini-2.5-pro"].map(OsString::from).to_vec()
+            );
+        }
+        assert_eq!(
+            managed_harness_from_agent(AgentKind::GeminiCli),
+            Some(ManagedHarness::Gemini)
         );
     }
 
@@ -10843,6 +10905,296 @@ mod tests {
                 ),
             ],
             "the probe is anonymous and the managed write uses only the selected profile's token"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_launch_diagnoses_foreign_service_without_starting_harness() {
+        use ai_memory_core::i18n::{Language, Localizer};
+
+        let posts = Arc::new(AtomicUsize::new(0));
+        let count = posts.clone();
+        let app = Router::new()
+            .route(
+                "/healthz",
+                axum::routing::get(|| async { axum::response::Html("<html>foreign</html>") }),
+            )
+            .route(
+                "/workstream/runs",
+                post(move || async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::METHOD_NOT_ALLOWED
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (temp, mut config, mut args) = offline_run_fixture(0).await;
+        let repo = temp.path().join("repo");
+        let home = temp.path().join("home");
+        let captured_args = temp.path().join("captured-args");
+        config.server_url = server_url;
+        config.auth.bearer_token = None;
+        config.runtime_env = crate::config::RuntimeEnv::for_checkout_tests(
+            repo.to_string_lossy(),
+            home.to_string_lossy(),
+            None,
+            false,
+        );
+        args.require_server = true;
+        args.env = vec![(
+            "CAPTURED_ARGS".to_string(),
+            captured_args.display().to_string(),
+        )];
+
+        for (index, language) in [Language::English, Language::PortugueseBrazil]
+            .into_iter()
+            .enumerate()
+        {
+            config.language = language;
+            config.i18n = Localizer::new(language);
+            let error =
+                run_from_with_wiring(&config, args.clone(), &repo, &WireOverrides::default())
+                    .await
+                    .unwrap_err();
+            assert!(!captured_args.exists(), "harness must not start");
+            assert_eq!(posts.load(Ordering::SeqCst), index + 1);
+            if language == Language::English {
+                let message = format!("{error:#}");
+                assert!(message.contains("Another service may"), "{message}");
+                assert!(
+                    message.contains("opening managed workstream; the agent was not started"),
+                    "{message}"
+                );
+                assert!(
+                    message
+                        .contains("POST /workstream/runs: server returned 405 Method Not Allowed"),
+                    "{message}"
+                );
+                assert!(!message.contains("405 Method Not Allowed:"), "{message}");
+                assert!(!message.contains("<html>foreign</html>"), "{message}");
+            } else {
+                let report = crate::localization::failure_report(
+                    &crate::localization::localize_failure(error, language),
+                );
+                assert!(
+                    report.contains("Outro serviço pode estar usando"),
+                    "{report}"
+                );
+                assert!(report.contains("405 Method Not Allowed"), "{report}");
+                assert!(!report.contains("Another service may"), "{report}");
+                assert!(!report.contains("<html>foreign</html>"), "{report}");
+            }
+        }
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_launch_diagnoses_healthy_200_incompatible_json_without_claiming_rejection() {
+        let posts = Arc::new(AtomicUsize::new(0));
+        let count = posts.clone();
+        let app = Router::new()
+            .route(
+                "/healthz",
+                axum::routing::get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"status":"ok"}"#,
+                    )
+                }),
+            )
+            .route(
+                "/workstream/runs",
+                post(move || async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"unexpected":true}"#,
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (temp, mut config, mut args) = offline_run_fixture(0).await;
+        let repo = temp.path().join("repo");
+        let home = temp.path().join("home");
+        let captured_args = temp.path().join("captured-args");
+        config.server_url = server_url;
+        config.auth.bearer_token = None;
+        config.runtime_env = crate::config::RuntimeEnv::for_checkout_tests(
+            repo.to_string_lossy(),
+            home.to_string_lossy(),
+            None,
+            false,
+        );
+        args.require_server = true;
+        args.env = vec![(
+            "CAPTURED_ARGS".to_string(),
+            captured_args.display().to_string(),
+        )];
+
+        let error = run_from_with_wiring(&config, args, &repo, &WireOverrides::default())
+            .await
+            .unwrap_err();
+        server.abort();
+        assert!(!captured_args.exists(), "harness must not start");
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("could not read the managed-workstream response"),
+            "{message}"
+        );
+        assert!(message.contains("may have completed"), "{message}");
+        assert!(
+            message.contains("opening managed workstream; the agent was not started"),
+            "{message}"
+        );
+        assert!(message.contains("parsing JSON body from POST"), "{message}");
+        assert!(
+            !message.contains("rejected the managed-workstream request"),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bound_project_foreign_404_sends_one_post_and_diagnoses_foreign_service() {
+        let run_posts = Arc::new(AtomicUsize::new(0));
+        let candidate_posts = Arc::new(AtomicUsize::new(0));
+        let auth_requests = Arc::new(AtomicUsize::new(0));
+        let bound_project_id = ai_memory_core::ProjectId::new();
+
+        let run_count = run_posts.clone();
+        let candidate_count = candidate_posts.clone();
+        let auth_count = auth_requests.clone();
+        let auth_count_candidates = auth_requests.clone();
+        let expected_id = bound_project_id;
+        let app = Router::new()
+            .route(
+                "/healthz",
+                axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                    assert!(!headers.contains_key(axum::http::header::AUTHORIZATION));
+                    (StatusCode::NOT_FOUND, "404 Not Found")
+                }),
+            )
+            .route(
+                "/workstream/runs",
+                post(
+                    move |headers: axum::http::HeaderMap,
+                          axum::Json(payload): axum::Json<serde_json::Value>| async move {
+                        if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                            auth_count.fetch_add(1, Ordering::SeqCst);
+                        }
+                        assert_eq!(payload["project_id"], expected_id.to_string());
+                        run_count.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::NOT_FOUND, "404 Not Found")
+                    },
+                ),
+            )
+            .route(
+                "/workstream/project-candidates",
+                post(move |headers: axum::http::HeaderMap| async move {
+                    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                        auth_count_candidates.fetch_add(1, Ordering::SeqCst);
+                    }
+                    candidate_count.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::NOT_FOUND, "404 Not Found")
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (temp, mut config, mut args) = offline_run_fixture(0).await;
+        let repo = temp.path().join("repo");
+        let home = temp.path().join("home");
+        let captured_args = temp.path().join("captured-args");
+        std::fs::write(
+            repo.join(".ai-memory.toml"),
+            "workspace = \"ws\"\nproject = \"proj\"\n",
+        )
+        .unwrap();
+        config.server_url = server_url;
+        config.auth.bearer_token = Some("bound-secret".to_owned());
+        config.runtime_env = crate::config::RuntimeEnv::for_checkout_tests(
+            repo.to_string_lossy(),
+            home.to_string_lossy(),
+            None,
+            false,
+        );
+        args.workspace = None;
+        args.project = None;
+        args.env = vec![(
+            "CAPTURED_ARGS".to_string(),
+            captured_args.display().to_string(),
+        )];
+
+        let endpoint = ServerEndpoint::for_checkout_at(&config, &repo)
+            .await
+            .unwrap();
+        let scope = ai_memory_core::ManagedProjectScope {
+            workspace_id: ai_memory_core::WorkspaceId::new(),
+            project_id: bound_project_id,
+            workspace: "ws".into(),
+            project: "proj".into(),
+        };
+        let fingerprints = ai_memory_workstream::inspect_repository_fingerprints(&repo).unwrap();
+        crate::commands::project_registry::record_project_binding(
+            &config,
+            &endpoint,
+            "proj",
+            &repo,
+            &scope,
+            &fingerprints,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::commands::project_registry::project_binding(
+                &config, &endpoint, "ws", "proj", &repo
+            )
+            .unwrap(),
+            Some(scope)
+        );
+
+        let error = run_from_with_wiring(&config, args, &repo, &WireOverrides::default())
+            .await
+            .unwrap_err();
+        server.abort();
+
+        assert!(!captured_args.exists(), "harness must not start");
+        assert_eq!(
+            run_posts.load(Ordering::SeqCst),
+            1,
+            "only one POST /workstream/runs should be sent"
+        );
+        assert_eq!(
+            candidate_posts.load(Ordering::SeqCst),
+            0,
+            "foreign 404 must not trigger POST /workstream/project-candidates"
+        );
+        assert_eq!(
+            auth_requests.load(Ordering::SeqCst),
+            1,
+            "only one authenticated HTTP request should be sent"
+        );
+        let message = format!("{error:#}");
+        assert!(message.contains("Another service may"), "{message}");
+        assert!(
+            message.contains("opening managed workstream; the agent was not started"),
+            "{message}"
+        );
+        assert!(
+            message.contains("POST /workstream/runs: server returned 404 Not Found: 404 Not Found"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("listing authorized project candidates"),
+            "{message}"
         );
     }
 
@@ -12611,6 +12963,101 @@ mod tests {
         }
         assert_eq!(requests[2].project, "override");
         assert!(requests[2].project_id.is_none());
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_run_fresh_sends_fresh_flag_and_does_not_prefill_native_session() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<PrepareManagedRunRequest>::new()));
+        let linked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/workstream/runs",
+                post({
+                    let requests = requests.clone();
+                    move |axum::Json(request): axum::Json<PrepareManagedRunRequest>| {
+                        let requests = requests.clone();
+                        async move {
+                            let native_session_id =
+                                (!request.fresh).then(|| "prior-codex-thread".to_owned());
+                            requests.lock().unwrap().push(request);
+                            axum::Json(PrepareManagedRunResponse {
+                                resolved_project: None,
+                                workstream_id: WorkstreamId::new(),
+                                workstream_name: "default".into(),
+                                run_id: ManagedRunId::new(),
+                                resolved_agent: Some(AgentKind::Codex),
+                                native_session_id,
+                                source_cursor: None,
+                                previous_native_session: None,
+                                sync_after: 0,
+                                sync_through: 0,
+                                may_adopt_existing_session: false,
+                                manifest_warning: None,
+                            })
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/workstream/runs/{run_id}/link",
+                post({
+                    let linked = linked.clone();
+                    move || {
+                        let linked = linked.clone();
+                        async move {
+                            linked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            StatusCode::NO_CONTENT
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/workstream/runs/{run_id}/finish",
+                post(|| async {
+                    axum::Json(FinishManagedRunResponse {
+                        imported_events: 0,
+                        latest_sequence: 0,
+                    })
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let (script, _captured) = capture_env_script(repo.path(), "AI_MEMORY_RUN_ID");
+        let mut config = launch_config(home.path(), data.path(), address);
+        config.run_autowire = false;
+
+        let mut args = run_args(RunHarnessChoice::Codex, script.clone(), Vec::new(), &[]);
+        args.fresh = true;
+        args.no_autowire = true;
+        args.no_exit_prompt = true;
+        assert_eq!(run_from(&config, args, repo.path()).await.unwrap(), 0);
+
+        let mut trailing_args = run_args(RunHarnessChoice::Codex, script, Vec::new(), &["--fresh"]);
+        trailing_args.no_autowire = true;
+        trailing_args.no_exit_prompt = true;
+        assert_eq!(
+            run_from(&config, trailing_args, repo.path()).await.unwrap(),
+            0
+        );
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].fresh, "--fresh flag sets request.fresh = true");
+        assert!(
+            requests[1].fresh,
+            "trailing --fresh sets request.fresh = true"
+        );
+        assert_eq!(
+            linked.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "--fresh must not pre-link a prior native session"
+        );
         server.abort();
     }
 

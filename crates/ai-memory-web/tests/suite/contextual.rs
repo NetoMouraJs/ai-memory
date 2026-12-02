@@ -129,7 +129,7 @@ async fn contextual_states_report_effective_configuration_and_mask_admin_setting
     );
     let app = mounted(
         &store,
-        wiki,
+        wiki.clone(),
         Some(RuntimeFeatures {
             llm_configured: true,
             learning_scheduled: true,
@@ -149,6 +149,28 @@ async fn contextual_states_report_effective_configuration_and_mask_admin_setting
             .find(|v| v["id"] == "learning")
             .unwrap()["state"],
         "Scheduled"
+    );
+    // Only the effective scheduler makes learning automatic: no other key
+    // starts a review on its own.
+    let app = mounted(
+        &store,
+        wiki,
+        Some(RuntimeFeatures {
+            llm_configured: true,
+            learning_scheduled: false,
+            ..Default::default()
+        }),
+    );
+    let (_, body) = get(&app, "/api/v1/docs/features/status", AuthLevel::Root, None).await;
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        json["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == "learning")
+            .unwrap()["state"],
+        "Manual only"
     );
 }
 
@@ -230,6 +252,7 @@ async fn contextual_page_sources_preserve_shared_pages_and_refuse_foreign_or_pri
         author_id: None,
         actor: ActorContext::anonymous(),
         evidence,
+        trust_class: None,
     };
     wiki.write_page(request(foreign, "secret.md", "# FOREIGN_SECRET", vec![]))
         .await
@@ -430,6 +453,7 @@ async fn contextual_evidence_paginates_versions_and_hides_expired_disagreements(
         author_id: None,
         actor: ActorContext::anonymous(),
         evidence,
+        trust_class: None,
     };
     let id = wiki
         .write_page(request(

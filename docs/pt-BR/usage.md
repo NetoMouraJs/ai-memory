@@ -132,6 +132,18 @@ AI_MEMORY_AUTO_HANDOFF=off claude -p "Review the parser change"
 
 O hook o encaminha como `auto_handoff=0` nos eventos dessa sessão, de modo que seu encerramento (ou ponto de verificação de turno do OpenCode/Antigravity) grava a página de resumo e enfileira a consolidação sem deixar um bastão. Outras sessões, incluindo aquelas em execução simultânea no mesmo projeto, mantêm o comportamento de `create_on_session_end` do servidor. `off`, `0`, `false` e `no` desativam; qualquer outro valor, ou deixá-lo indefinido, não altera nada. Ele pode apenas remover o bastão automático desta sessão, nunca criar um que o servidor não criaria. O binário nativo `ai-memory hook`, os pacotes de hooks shell e PowerShell e os plugins TypeScript gerados leem-no (#1951).
 
+### Workers de orquestradores
+
+Um orquestrador que lança agentes como workers pode definir mais três variáveis no ambiente do worker. Só o `ai-memory hook` nativo as lê; os pacotes shell e PowerShell e os plugins TypeScript gerados as ignoram.
+
+| Variável | Valores | Efeito |
+|---|---|---|
+| `AI_MEMORY_HOOK_INJECT` | `all` (padrão), `no-handoff`, `none` | `no-handoff` mantém a recuperação, as âncoras, os recaps, os briefs e o digest do perfil, mas pede ao servidor que deixe de fora o handoff pendente e o aviso de inbox (`handoff=0&inbox=0`), ignora o aviso de inbox a cada prompt e nunca encerra a sessão interrompida que um snapshot de recuperação nomeia. `none` não faz nenhum pedido de contexto. A captura nunca muda. Um valor não reconhecido conta como `none`, para que um erro de digitação não entregue a um revisor o handoff do operador. |
+| `AI_MEMORY_SESSION_ROLE` | `automation`, `builder`, `reviewer`, `qa` | Gravado como a origem da sessão, no lugar de `AI_MEMORY_SESSION_ORIGIN`. Todo role conta como automação para `[profile] harvest_prompts = "interactive"`. Um role desconhecido é ignorado. |
+| `AI_MEMORY_SESSION_LABEL` | texto livre | Enviado como o nome de exibição da sessão, substituindo o nome que o harness lhe dá. Sanitizado e cortado em 256 bytes. |
+
+O servidor registra o início de cada worker com o nível, o role e o rótulo que recebeu, para que um orquestrador confirme que as variáveis chegaram a um harness cuja saída de hook fica oculta. `ai-memory capabilities --json` lista os valores aceitos, para que um launcher saiba se o binário instalado os suporta. Combine `none` ou `no-handoff` com `AI_MEMORY_AUTO_HANDOFF=off` para que o worker também não deixe um bastão para a próxima sessão do operador.
+
 ## Recuperação pós-compactação
 
 Quando o Claude Code ou o Codex compactam seu contexto de trabalho, o
@@ -208,7 +220,7 @@ instruções instaladas, como os harnesses na última linha abaixo.
 | Codex | Automático (hook nativo): `SessionStart` com origem `compact`, como contexto de desenvolvedor antes da próxima solicitação ao modelo |
 | Factory Droid | Automático (hook nativo): `SessionStart` com origem `compact`, anexado ao novo contexto de sessão |
 | OpenCode V1 | Automático: o hook `experimental.session.compacting` adiciona uma linha a `output.context` solicitando ao resumo que mantenha o id da sessão e aponte para o ai-memory, e `session.compacted` arma a âncora para a transformação de sistema até a próxima compactação |
-| OpenCode V2 | Automático: o hook `compaction` adiciona a mesma linha como uma parte `system`, e `session.compaction.ended` arma a âncora para o hook `context` até a próxima compactação |
+| OpenCode V2 | Automático: o hook `compaction` adiciona a mesma linha como uma parte `system`, e o hook `context` arma a âncora pela mensagem `<conversation-checkpoint>` que abre o histórico, de modo que ela vai em toda chamada ao modelo desde a primeira até a próxima compactação |
 | Gemini CLI, Cursor, GitHub Copilot CLI, Kimi Code, Grok Build, Kiro CLI, Cline, Muse Code e os demais | Apenas instruções: esses harnesses não possuem hook que possa adicionar contexto após uma compactação (o Muse relata uma origem `compact`, mas seu contrato de saída não foi publicado, de modo que seu início por compactação apenas ignora a reivindicação de handoff), portanto o agente segue as instruções instaladas e lê os prompts de sua própria sessão |
 
 Quando nenhuma âncora chega, o agente chama `memory_read_session_observations`
@@ -558,7 +570,10 @@ anexação em `end_of_page` a segue e novas seções vêm por último. Assim,
 lote adicione; o texto que deve vir depois de um novo título vai no `content` desse
 `add_section`. Um novo título recebe uma linha em branco antes e depois. Substituir uma
 seção também substitui as seções aninhadas nela, portanto, outra edição em uma
-delas é um destino sobreposto. Títulos duplicados, tokens de página ou seção
+delas é um destino sobreposto. `replace_section` recusa o título de nível 1
+com `title_section`, porque a seção do título é a página inteira; use
+`memory_write_page` para alterar o texto sob o título. Títulos duplicados,
+tokens de página ou seção
 desatualizados, destinos sobrepostos, falha na admissão ou um gravador simultâneo rejeitam
 o lote inteiro. O frontmatter existente é preservado; o corpo final ainda passa
 pelo sanitizador normal, admissão, atribuição, versionamento, índice e
@@ -660,7 +675,7 @@ ai-memory install-skills --target-dir .custom/skills --force
 ```
 
 Para o Devin, habilidades locais do projeto são instaladas em `.devin/skills`. Instalações
-globais do Devin usam `%APPDATA%\devin\skills` no Windows e `~/.devin/skills`
+globais do Devin usam `%APPDATA%\devin\skills` no Windows e `~/.config/devin/skills`
 em sistemas não Windows. Para a Grok Build CLI, habilidades locais do projeto ficam sob
 `.grok/skills` e globais sob `$GROK_HOME/skills` (padrão
 `~/.grok/skills`). Uma instalação global de habilidades do Grok também grava a regra de handoff do

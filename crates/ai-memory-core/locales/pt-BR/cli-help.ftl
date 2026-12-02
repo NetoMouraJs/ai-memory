@@ -268,7 +268,7 @@ cli-help-root-install-hooks-apply-help = { "Modificar a configuração de hooks 
 cli-help-root-install-hooks-config-file-help = { "Substituir o caminho de configurações/plugin/extensão do agente selecionado. No OpenClaw, é o diretório do pacote de plugin gerado; no Cline CLI, é o diretório de hooks" }
 cli-help-root-install-hooks-scope-help = { "Onde gravar a configuração de hooks. No Claude Code, `project` aponta para `.claude/settings.local.json` do repositório (na raiz git quando disponível) e ignora `CLAUDE_CONFIG_DIR`. No Cline CLI, aponta para `.cline/hooks` no checkout atual. Não pode ser combinado com `--config-file`, que indica o destino diretamente" }
 cli-help-root-install-hooks-project-strategy-help = { "Estratégia de projeto padrão a incluir nos hooks instalados. `repo-root` resolve cada sessão pela raiz principal do repositório git (unificando subdiretórios e worktrees) sem exigir marcador `.ai-memory.toml` por repositório. O `project_strategy` do marcador continua prevalecendo. `basename` não inclui estratégia e mantém o comportamento anterior. Omitir deixa indefinido: uma reaplicação `--apply` preserva a estratégia anterior, para que uma reaplicação simples (ex.: atualização automática em `ai-memory upgrade`) não reverta silenciosamente `repo-root` para `basename`" }
-cli-help-root-install-hooks-capture-assistant-help = { "Capturar um trecho sanitizado do turno final do assistente pelo hook nativo Stop. Compatível com Claude Code, Codex e OpenCode 2 em plataforma nativa; o servidor também precisa definir `capture_assistant = true`. Uma reaplicação simples preserva a ativação existente. Desabilitado por padrão" }
+cli-help-root-install-hooks-capture-assistant-help = { "Capturar um trecho sanitizado do turno final do assistente pelo hook nativo Stop. Compatível com Claude Code, Codex, OpenCode 2 e Pi em plataforma nativa. O servidor também precisa definir `capture_assistant = true`. Uma reaplicação simples preserva a ativação existente. Desabilitado por padrão" }
 cli-help-root-install-hooks-absolute-paths-help = { "Gravar o executável e o diretório de dados como caminhos absolutos, com aspas de shell, nos comandos de hook, em vez da forma `\"$HOME/...\"`. `AI_MEMORY_HOOK_ABSOLUTE_PATHS=1` desativa do mesmo modo" }
 cli-help-root-install-hooks-capture-mode-help = { "Persistir o modo de falha de captura desta instalação (#446). Em `allowlist`, repositórios sem marcador `.ai-memory.toml` não emitem eventos de ciclo de vida, em nenhum agente. Armazenado no diretório de dados para que uma reaplicação simples `--apply`, inclusive no `upgrade`, não o elimine na regeneração. Omitir preserva o modo; `--capture-mode denylist` restaura o padrão" }
 cli-help-root-install-hooks-no-capture-prompts-help = { "Não instalar o hook de captura `UserPromptSubmit` do Claude Code. Assim, o texto de prompts é excluído antes de entrar no spool local ou na transmissão. Uma reaplicação simples `--apply` preserva a desativação existente; use `--capture-prompts` para reabilitar explicitamente" }
@@ -525,15 +525,17 @@ cli-help-root-user-patch-name-help = { "Novo nome de exibição. Texto vazio lim
 cli-help-root-user-patch-email-help = { "Novo email. Texto vazio limpa o valor" }
 cli-help-root-user-patch-role-help = { "Nova função: `root` ou `user`" }
 cli-help-root-user-patch-json-help = { "Emitir a resposta como JSON em vez de texto para leitura humana" }
-cli-help-root-user-grant-about = { "Conceder `read` ou `write` a um usuário em projeto, ou alterar o nível (#708). Permissões controlam projetos `restricted`; projetos `open` admitem todos — veja `ai-memory project access`" }
+cli-help-root-user-grant-about = { "Conceder `read` ou `write` a um usuário em projeto, ou com `--all-projects` em todos os projetos de um espaço de trabalho, ou alterar o nível (#708). Permissões controlam projetos `restricted`; projetos `open` admitem todos — veja `ai-memory project access`" }
 cli-help-root-user-grant-user-help = { "Usuário, pelo nome" }
 cli-help-root-user-grant-workspace-help = { "Espaço de trabalho do projeto" }
-cli-help-root-user-grant-project-help = { "Projeto, pelo nome" }
+cli-help-root-user-grant-project-help = { "Projeto, pelo nome. Obrigatório, a menos que `--all-projects` seja informado" }
+cli-help-root-user-grant-all-projects-help = { "Conceder todos os projetos do espaço de trabalho, atuais e futuros, em vez de um projeto. Nunca presumido: omitir `--project` é um erro" }
 cli-help-root-user-grant-level-help = { "`read` ou `write`. Obrigatório: um nível omitido não é presumido" }
-cli-help-root-user-revoke-about = { "Remover todas as permissões de um usuário em um projeto" }
+cli-help-root-user-revoke-about = { "Remover todas as permissões de um usuário em um projeto, ou com `--all-projects` a permissão dele em todo o espaço de trabalho" }
 cli-help-root-user-revoke-user-help = { "Usuário, pelo nome" }
 cli-help-root-user-revoke-workspace-help = { "Espaço de trabalho do projeto" }
-cli-help-root-user-revoke-project-help = { "Projeto, pelo nome" }
+cli-help-root-user-revoke-project-help = { "Projeto, pelo nome. Obrigatório, a menos que `--all-projects` seja informado" }
+cli-help-root-user-revoke-all-projects-help = { "Revogar a permissão em todo o espaço de trabalho em vez da de um projeto. As permissões por projeto que o usuário tem no espaço de trabalho continuam valendo" }
 cli-help-root-user-grants-about = { "Listar permissões: de um usuário com `--user`, ou todas no servidor" }
 cli-help-root-user-grants-user-help = { "Somente permissões deste usuário. Omita para todas no servidor" }
 cli-help-root-user-grants-json-help = { "Emitir a resposta como JSON em vez de tabela" }

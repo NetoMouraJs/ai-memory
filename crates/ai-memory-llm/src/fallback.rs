@@ -81,11 +81,17 @@ struct CandidateState {
     circuit_open_until: Option<Instant>,
     /// Why the circuit was last opened, for health reporting.
     circuit_reason: Option<FailoverClass>,
+    circuit_transport_unreachable: bool,
 }
 
 struct CandidateEntry {
     candidate: Candidate,
     state: Mutex<CandidateState>,
+}
+
+struct CandidateFailure {
+    description: String,
+    quota_until: Option<Instant>,
 }
 
 /// Ordered LLM provider fallback chain.
@@ -155,14 +161,6 @@ impl FallbackLlmProvider {
         }
     }
 
-    fn circuit_open(&self, index: usize) -> bool {
-        let state = self.entries[index]
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        matches!(state.circuit_open_until, Some(until) if Instant::now() < until)
-    }
-
     fn record_success(&self, index: usize) {
         {
             let mut state = self.entries[index]
@@ -172,6 +170,7 @@ impl FallbackLlmProvider {
             state.last_success_at = Some(Timestamp::now());
             state.circuit_open_until = None;
             state.circuit_reason = None;
+            state.circuit_transport_unreachable = false;
         }
         let previous = self
             .last_selected
@@ -219,6 +218,7 @@ impl FallbackLlmProvider {
                 {
                     state.circuit_open_until = Some(deadline);
                     state.circuit_reason = Some(class);
+                    state.circuit_transport_unreachable = err.is_transport_unreachable();
                 }
             }
             cooldown.is_some() && !circuit_was_open
@@ -260,9 +260,10 @@ impl FallbackLlmProvider {
         }
     }
 
-    fn describe_failure(&self, index: usize, err: &LlmError) -> String {
-        let candidate = &self.entries[index].candidate;
-        match err.http_status() {
+    fn describe_failure(&self, index: usize, err: &LlmError) -> CandidateFailure {
+        let entry = &self.entries[index];
+        let candidate = &entry.candidate;
+        let description = match err.http_status() {
             Some(status) => format!(
                 "{}/{}: {} {status}",
                 candidate.provider,
@@ -275,29 +276,83 @@ impl FallbackLlmProvider {
                 candidate.model,
                 err.class()
             ),
+        };
+        let quota_until = match self.cooldown_for(err) {
+            Some((FailoverClass::QuotaExhausted, delay)) => {
+                let state = entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let deadline = Instant::now() + delay;
+                Some(
+                    state
+                        .circuit_open_until
+                        .map_or(deadline, |open| open.max(deadline)),
+                )
+            }
+            _ => None,
+        };
+        CandidateFailure {
+            description,
+            quota_until,
         }
     }
 
     /// Summary entry for a candidate skipped because its circuit is open, so
     /// an aggregate error with every circuit open still names the reason.
-    fn describe_skipped(&self, index: usize) -> String {
-        let candidate = &self.entries[index].candidate;
-        let reason = self.entries[index]
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    fn skipped_candidate(&self, index: usize) -> Option<(CandidateFailure, bool)> {
+        let entry = &self.entries[index];
+        let state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        let until = state.circuit_open_until?;
+        if Instant::now() >= until {
+            return None;
+        }
+
+        let candidate = &entry.candidate;
+        let reason = state
             .circuit_reason
             .map_or("transient", FailoverClass::as_str);
-        format!(
-            "{}/{}: skipped (circuit open: {reason})",
-            candidate.provider, candidate.model
-        )
+        Some((
+            CandidateFailure {
+                description: format!(
+                    "{}/{}: skipped (circuit open: {reason})",
+                    candidate.provider, candidate.model
+                ),
+                quota_until: (state.circuit_reason == Some(FailoverClass::QuotaExhausted))
+                    .then_some(until),
+            },
+            state.circuit_transport_unreachable,
+        ))
     }
 
-    fn exhausted(&self, attempted: usize, summary: Vec<String>) -> LlmError {
-        LlmError::AllCandidatesFailed {
-            attempted,
-            summary: summary.join("; "),
+    fn exhausted(
+        attempted: usize,
+        failures: Vec<CandidateFailure>,
+        transport_unreachable: bool,
+    ) -> LlmError {
+        let quota_until = if failures.iter().all(|failure| failure.quota_until.is_some()) {
+            let deadlines = failures.iter().filter_map(|failure| failure.quota_until);
+            deadlines.clone().min().zip(deadlines.max())
+        } else {
+            None
+        };
+        let summary = failures
+            .into_iter()
+            .map(|failure| failure.description)
+            .collect::<Vec<_>>()
+            .join("; ");
+        if transport_unreachable {
+            LlmError::FallbackTransportUnreachable { attempted, summary }
+        } else if let Some((first, last)) = quota_until {
+            let now = Instant::now();
+            LlmError::FallbackQuotaExhausted {
+                attempted,
+                summary,
+                retry_after: first.saturating_duration_since(now),
+                restart_retry_after: last.saturating_duration_since(now),
+            }
+        } else {
+            LlmError::AllCandidatesFailed { attempted, summary }
         }
     }
 }
@@ -319,9 +374,11 @@ impl LlmProvider for FallbackLlmProvider {
     async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
         let mut attempted = 0usize;
         let mut summary = Vec::new();
+        let mut transport_unreachable = !self.entries.is_empty();
         for (i, entry) in self.entries.iter().enumerate() {
-            if self.circuit_open(i) {
-                summary.push(self.describe_skipped(i));
+            if let Some((description, skipped_for_transport)) = self.skipped_candidate(i) {
+                summary.push(description);
+                transport_unreachable &= skipped_for_transport;
                 continue;
             }
             attempted += 1;
@@ -332,6 +389,7 @@ impl LlmProvider for FallbackLlmProvider {
                 }
                 Err(err) => {
                     let fail_over = err.should_fail_over();
+                    transport_unreachable &= err.is_transport_unreachable();
                     summary.push(self.describe_failure(i, &err));
                     self.record_error(i, &err);
                     if !fail_over {
@@ -340,7 +398,7 @@ impl LlmProvider for FallbackLlmProvider {
                 }
             }
         }
-        Err(self.exhausted(attempted, summary))
+        Err(Self::exhausted(attempted, summary, transport_unreachable))
     }
 
     async fn complete_with_operation_id(
@@ -350,9 +408,11 @@ impl LlmProvider for FallbackLlmProvider {
     ) -> LlmResult<ChatResponse> {
         let mut attempted = 0usize;
         let mut summary = Vec::new();
+        let mut transport_unreachable = !self.entries.is_empty();
         for (i, entry) in self.entries.iter().enumerate() {
-            if self.circuit_open(i) {
-                summary.push(self.describe_skipped(i));
+            if let Some((description, skipped_for_transport)) = self.skipped_candidate(i) {
+                summary.push(description);
+                transport_unreachable &= skipped_for_transport;
                 continue;
             }
             attempted += 1;
@@ -368,6 +428,7 @@ impl LlmProvider for FallbackLlmProvider {
                 }
                 Err(err) => {
                     let fail_over = err.should_fail_over();
+                    transport_unreachable &= err.is_transport_unreachable();
                     summary.push(self.describe_failure(i, &err));
                     self.record_error(i, &err);
                     if !fail_over {
@@ -376,7 +437,7 @@ impl LlmProvider for FallbackLlmProvider {
                 }
             }
         }
-        Err(self.exhausted(attempted, summary))
+        Err(Self::exhausted(attempted, summary, transport_unreachable))
     }
 
     async fn complete_structured_raw(
@@ -386,9 +447,11 @@ impl LlmProvider for FallbackLlmProvider {
     ) -> LlmResult<serde_json::Value> {
         let mut attempted = 0usize;
         let mut summary = Vec::new();
+        let mut transport_unreachable = !self.entries.is_empty();
         for (i, entry) in self.entries.iter().enumerate() {
-            if self.circuit_open(i) {
-                summary.push(self.describe_skipped(i));
+            if let Some((description, skipped_for_transport)) = self.skipped_candidate(i) {
+                summary.push(description);
+                transport_unreachable &= skipped_for_transport;
                 continue;
             }
             attempted += 1;
@@ -404,6 +467,7 @@ impl LlmProvider for FallbackLlmProvider {
                 }
                 Err(err) => {
                     let fail_over = err.should_fail_over();
+                    transport_unreachable &= err.is_transport_unreachable();
                     summary.push(self.describe_failure(i, &err));
                     self.record_error(i, &err);
                     if !fail_over {
@@ -412,7 +476,7 @@ impl LlmProvider for FallbackLlmProvider {
                 }
             }
         }
-        Err(self.exhausted(attempted, summary))
+        Err(Self::exhausted(attempted, summary, transport_unreachable))
     }
 
     async fn complete_structured_raw_with_operation_id(
@@ -423,9 +487,11 @@ impl LlmProvider for FallbackLlmProvider {
     ) -> LlmResult<serde_json::Value> {
         let mut attempted = 0usize;
         let mut summary = Vec::new();
+        let mut transport_unreachable = !self.entries.is_empty();
         for (i, entry) in self.entries.iter().enumerate() {
-            if self.circuit_open(i) {
-                summary.push(self.describe_skipped(i));
+            if let Some((description, skipped_for_transport)) = self.skipped_candidate(i) {
+                summary.push(description);
+                transport_unreachable &= skipped_for_transport;
                 continue;
             }
             attempted += 1;
@@ -445,6 +511,7 @@ impl LlmProvider for FallbackLlmProvider {
                 }
                 Err(err) => {
                     let fail_over = err.should_fail_over();
+                    transport_unreachable &= err.is_transport_unreachable();
                     summary.push(self.describe_failure(i, &err));
                     self.record_error(i, &err);
                     if !fail_over {
@@ -453,7 +520,7 @@ impl LlmProvider for FallbackLlmProvider {
                 }
             }
         }
-        Err(self.exhausted(attempted, summary))
+        Err(Self::exhausted(attempted, summary, transport_unreachable))
     }
 
     fn candidate_health(&self) -> Vec<CandidateHealth> {
@@ -946,12 +1013,12 @@ mod tests {
             let mut state = chain.entries[0].state.lock().unwrap();
             state.circuit_open_until = Some(Instant::now() + Duration::from_secs(600));
         }
-        assert!(chain.circuit_open(0));
+        assert!(chain.skipped_candidate(0).is_some());
 
         chain.record_success(0);
 
         assert!(
-            !chain.circuit_open(0),
+            chain.skipped_candidate(0).is_none(),
             "a success must close the circuit immediately, not wait out the cooldown"
         );
     }
@@ -967,7 +1034,7 @@ mod tests {
             let mut state = chain.entries[0].state.lock().unwrap();
             state.circuit_open_until = Some(Instant::now() - Duration::from_secs(1));
         }
-        assert!(!chain.circuit_open(0));
+        assert!(chain.skipped_candidate(0).is_none());
     }
 
     #[tokio::test]
@@ -1250,7 +1317,11 @@ mod tests {
         let primary = Arc::new(ScriptedLlm::err(
             "anthropic",
             "claude",
-            quota(400, ANTHROPIC_CREDIT_BODY),
+            LlmError::Provider {
+                status: 400,
+                body: ANTHROPIC_CREDIT_BODY.into(),
+                retry_after: Some(Duration::from_secs(1200)),
+            },
         ));
         let fallback = Arc::new(ScriptedLlm::err(
             "openai",
@@ -1266,10 +1337,25 @@ mod tests {
             .complete(ChatRequest::user_prompt("hi"))
             .await
             .expect_err("nothing is left to answer");
-        let LlmError::AllCandidatesFailed { attempted, summary } = &err else {
-            panic!("expected AllCandidatesFailed, got {err}");
+        let LlmError::FallbackQuotaExhausted {
+            attempted,
+            summary,
+            retry_after,
+            restart_retry_after,
+        } = &err
+        else {
+            panic!("expected FallbackQuotaExhausted, got {err}");
         };
         assert_eq!(*attempted, 2);
+        assert!(
+            (DEFAULT_QUOTA_COOLDOWN - Duration::from_secs(1)..=DEFAULT_QUOTA_COOLDOWN)
+                .contains(retry_after),
+            "the first eligible candidate accounts for each provider's retry hint"
+        );
+        assert!(
+            (Duration::from_secs(1199)..=Duration::from_secs(1200)).contains(restart_retry_after),
+            "a restart deadline must cover the candidate with the longer retry hint"
+        );
         assert!(
             summary.contains("anthropic/claude: quota-exhausted 400"),
             "{summary}"
@@ -1282,6 +1368,7 @@ mod tests {
         assert!(!rendered.contains("credit balance"), "{rendered}");
         assert!(!rendered.contains("insufficient_quota"), "{rendered}");
         assert!(!err.is_transient());
+        assert!(err.is_quota_exhausted());
 
         // While both windows are open nothing is sent, and the error still
         // says why instead of an empty summary.
@@ -1291,8 +1378,11 @@ mod tests {
             .expect_err("both circuits are open");
         assert_eq!(primary.calls(), 1);
         assert_eq!(fallback.calls(), 1);
-        let LlmError::AllCandidatesFailed { attempted, summary } = &err else {
-            panic!("expected AllCandidatesFailed, got {err}");
+        let LlmError::FallbackQuotaExhausted {
+            attempted, summary, ..
+        } = &err
+        else {
+            panic!("expected FallbackQuotaExhausted, got {err}");
         };
         assert_eq!(*attempted, 0);
         assert!(

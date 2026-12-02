@@ -92,6 +92,30 @@ pub enum LlmError {
         /// attempt, joined with `"; "`.
         summary: String,
     },
+
+    /// The chain was exhausted solely by transient HTTP transport errors
+    /// and circuits still open after such errors.
+    #[error("llm fallback chain exhausted after {attempted} candidate(s): {summary}")]
+    FallbackTransportUnreachable {
+        /// Number of candidates actually attempted.
+        attempted: usize,
+        /// Redacted candidate labels and error categories.
+        summary: String,
+    },
+
+    /// Every candidate reported exhausted quota or still has a quota circuit open.
+    #[error("llm fallback chain exhausted after {attempted} candidate(s): {summary}")]
+    FallbackQuotaExhausted {
+        /// Number of candidates actually attempted.
+        attempted: usize,
+        /// Redacted candidate labels and error categories.
+        summary: String,
+        /// Time until the first candidate is eligible again.
+        retry_after: Duration,
+        /// Time until all candidate cooldowns end. A caller recovering without
+        /// the individual circuits can use this to avoid retrying one early.
+        restart_retry_after: Duration,
+    },
 }
 
 /// What a failed call means for retries and for an ordered fallback chain.
@@ -152,6 +176,7 @@ impl LlmError {
                 }
             }
             Self::Http(e) if e.is_timeout() || e.is_connect() => FailoverClass::Transient,
+            Self::FallbackQuotaExhausted { .. } => FailoverClass::QuotaExhausted,
             _ => FailoverClass::Permanent,
         }
     }
@@ -172,6 +197,16 @@ impl LlmError {
     #[must_use]
     pub fn is_transient(&self) -> bool {
         self.failover_class() == FailoverClass::Transient
+    }
+
+    /// Whether the durable queue can use transport outage recovery.
+    ///
+    /// The durable queue can recover a chain exhausted solely by transport
+    /// errors. Immediate retry loops still use [`Self::is_transient`].
+    #[must_use]
+    pub fn is_transport_unreachable(&self) -> bool {
+        matches!(self, Self::FallbackTransportUnreachable { .. })
+            || matches!(self, Self::Http(error) if self.is_transient() && error.status().is_none())
     }
 
     /// Whether the provider reported exhausted credit, quota or billing, or
@@ -216,6 +251,7 @@ impl LlmError {
     pub const fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::Provider { retry_after, .. } => *retry_after,
+            Self::FallbackQuotaExhausted { retry_after, .. } => Some(*retry_after),
             _ => None,
         }
     }
@@ -238,6 +274,8 @@ impl LlmError {
             Self::CapacityBusy(_) => "capacity-busy",
             Self::Schema(_) => "schema",
             Self::AllCandidatesFailed { .. } => "all-candidates-failed",
+            Self::FallbackTransportUnreachable { .. } => "fallback-transport-unreachable",
+            Self::FallbackQuotaExhausted { .. } => "fallback-quota-exhausted",
         }
     }
 }

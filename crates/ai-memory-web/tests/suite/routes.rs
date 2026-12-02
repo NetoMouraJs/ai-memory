@@ -94,6 +94,7 @@ fn new_page(
         expires_at: None,
         entities: Vec::new(),
         evidence: Vec::new(),
+        trust_class: None,
     }
 }
 
@@ -116,6 +117,7 @@ fn wiki_req(
         author_id: None,
         actor: ai_memory_core::ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     }
 }
 
@@ -1330,6 +1332,7 @@ async fn api_pages_derives_kind_from_path_when_frontmatter_absent() {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -1352,6 +1355,7 @@ async fn api_pages_derives_kind_from_path_when_frontmatter_absent() {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -2034,6 +2038,7 @@ async fn seed_session(
                     body: (*body).to_owned(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
                 &ai_memory_core::Sanitizer::builtin(),
             ))
@@ -3398,6 +3403,12 @@ async fn api_search_empty_query_returns_empty_array() {
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
 
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
@@ -3407,6 +3418,41 @@ async fn api_search_empty_query_returns_empty_array() {
         json.as_array().expect("array").is_empty(),
         "empty query yields no hits: {json}"
     );
+}
+
+/// A blank `q` answers `[]` only for a request whose scope is valid: the scope
+/// rules do not depend on the search term.
+#[tokio::test]
+async fn api_search_validates_scope_before_answering_an_empty_query() {
+    let (_tmp, store, wiki) = setup().await;
+
+    for (uri, status) in [
+        ("/search?q=&workspace=default", StatusCode::BAD_REQUEST),
+        (
+            "/search?q=%20&workspace=nope&project=nope",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let app = api_router(store.reader.clone(), wiki.clone());
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), status, "{uri}");
+    }
+
+    let scopes: Vec<Value> = (0..26)
+        .map(|i| serde_json::json!({"workspace": "default", "project": format!("p{i}")}))
+        .collect();
+    let app = api_router(store.reader.clone(), wiki.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/search")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"q": "", "scopes": scopes}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -3590,6 +3636,7 @@ async fn viewer_filtered_api_reads_are_never_served_from_cache() {
         author_id: None,
         actor: ai_memory_core::ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     })
     .await
     .unwrap();
@@ -3795,6 +3842,7 @@ async fn api_page_handler_emits_etag_and_supports_if_none_match() {
         author_id: None,
         actor: ai_memory_core::ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     })
     .await
     .unwrap();
@@ -3968,6 +4016,7 @@ async fn api_page_handler_etag_differs_per_page() {
         author_id: None,
         actor: ai_memory_core::ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     })
     .await
     .unwrap();
@@ -3984,6 +4033,7 @@ async fn api_page_handler_etag_differs_per_page() {
         author_id: None,
         actor: ai_memory_core::ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     })
     .await
     .unwrap();
@@ -5194,6 +5244,254 @@ async fn a_trusted_proxy_user_is_not_subject_to_restricted_without_a_db_identity
     }
 }
 
+/// GHSA-v4vw-rf7v-cxgf read-side sibling on `/api/v1` and `/web`: while an
+/// ordinary project stays open to a non-root trusted-proxy caller
+/// (`AuthLevel::User` without `AuthorizedViewer` → `ScopeCaller::ProxyUser`),
+/// any private per-operator profile (`_profile.<user_id>`) must return `403`
+/// on direct URLs and disappear completely from `/api/v1/workspaces`,
+/// `/api/v1/projects`, `/api/v1/search`, `/api/v1/graph`, `/web/`, `/web/search`,
+/// `/web/graph`, `/web/inbox`, and cross-project page links — while the owning
+/// DB user (`alice`) and `root` still read and discover it.
+#[tokio::test]
+async fn proxy_user_cannot_read_or_discover_private_profiles_across_web_and_api() {
+    use ai_memory_core::profile::{EffectiveProfileShare, user_profile_project};
+    use ai_memory_core::{ActorContext, AuthLevel, AuthorizedViewer, NewUser, UserRole};
+
+    let (_tmp, store, wiki) = setup().await;
+    let default_ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let scratch = store
+        .writer
+        .get_or_create_project(default_ws, "scratch", None)
+        .await
+        .unwrap();
+    let private_only_ws = store
+        .writer
+        .get_or_create_workspace("private-only")
+        .await
+        .unwrap();
+    let alice = store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: "alice".into(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let alice_profile = ai_memory_store::create_profile_scope(
+        &store.reader,
+        &store.writer,
+        EffectiveProfileShare::User,
+        default_ws,
+        Some(alice),
+    )
+    .await
+    .unwrap();
+    let alice_profile_name = user_profile_project(alice);
+    let (orphan_priv_proj, _) = store
+        .writer
+        .get_or_create_project_as(private_only_ws, &alice_profile_name, None, Some(alice))
+        .await
+        .unwrap();
+
+    wiki.write_page(wiki_req(
+        default_ws,
+        scratch,
+        "notes/index.md",
+        "# Scratch Index\n\nsharedsearchneedle open team notes.",
+    ))
+    .await
+    .unwrap();
+    wiki.write_page(wiki_req(
+        default_ws,
+        alice_profile.project_id,
+        "profile/secret.md",
+        "# Alice Secret\n\nalicesecretprofiletoken sharedsearchneedle [[default/scratch:notes/index.md]].",
+    ))
+    .await
+    .unwrap();
+    wiki.write_page(wiki_req(
+        private_only_ws,
+        orphan_priv_proj,
+        "profile/secret2.md",
+        "# Private Only\n\nalicesecretprofiletoken.",
+    ))
+    .await
+    .unwrap();
+
+    let api = api_router(store.reader.clone(), wiki.clone());
+    let web = router(store.reader.clone(), wiki.clone());
+
+    #[derive(Clone, Copy)]
+    enum Caller {
+        BobProxy,
+        Alice,
+        Root,
+    }
+
+    let send = |app: axum::Router, uri: String, who: Caller| async move {
+        let mut req = Request::builder().uri(&uri);
+        req = match who {
+            Caller::BobProxy => req
+                .extension(ActorContext {
+                    user: Some("bob-proxied".into()),
+                    ..ActorContext::default()
+                })
+                .extension(AuthLevel::User),
+            Caller::Alice => req
+                .extension(ActorContext {
+                    user: Some("alice".into()),
+                    ..ActorContext::default()
+                })
+                .extension(AuthLevel::User)
+                .extension(AuthorizedViewer(alice)),
+            Caller::Root => req.extension(AuthLevel::Root),
+        };
+        let resp = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 4_000_000)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    };
+
+    // 1. Direct `/api/v1` and `/web` URLs naming `_profile.<alice>` -> 403 for BobProxy.
+    let direct_api_urls = [
+        format!("/workspaces/default/projects/{alice_profile_name}/pages"),
+        format!("/workspaces/default/projects/{alice_profile_name}/pages/profile/secret.md"),
+        format!("/workspaces/default/projects/{alice_profile_name}/history/profile/secret.md"),
+        format!("/workspaces/default/projects/{alice_profile_name}/recent"),
+        format!("/workspaces/default/projects/{alice_profile_name}/briefing"),
+        format!("/workspaces/default/projects/{alice_profile_name}/overview"),
+        format!("/workspaces/default/projects/{alice_profile_name}/graph"),
+        format!("/workspaces/default/projects/{alice_profile_name}/handoffs"),
+        format!("/workspaces/default/projects/{alice_profile_name}/sessions"),
+        format!("/search?q=sharedsearchneedle&workspace=default&project={alice_profile_name}"),
+        format!("/search?q=sharedsearchneedle&scope=default/{alice_profile_name}"),
+        "/workspaces/private-only/overview".to_owned(),
+    ];
+    for uri in &direct_api_urls {
+        let (status, body) = send(api.clone(), uri.clone(), Caller::BobProxy).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "API {uri}: {body}");
+        assert!(
+            !body.contains("alicesecretprofiletoken"),
+            "API {uri}: {body}"
+        );
+    }
+
+    let direct_web_urls = [
+        format!("/w/default/{alice_profile_name}"),
+        format!("/w/default/{alice_profile_name}/p/profile/secret.md"),
+        format!("/w/default/{alice_profile_name}/p/profile/"),
+        format!("/w/default/{alice_profile_name}/h/profile/secret.md"),
+        format!("/w/default/{alice_profile_name}/graph"),
+        format!("/search?workspace=default&project={alice_profile_name}&q=sharedsearchneedle"),
+        format!("/inbox?workspace=default&project={alice_profile_name}"),
+    ];
+    for uri in &direct_web_urls {
+        let (status, body) = send(web.clone(), uri.clone(), Caller::BobProxy).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "Web {uri}: {body}");
+        assert!(
+            !body.contains("alicesecretprofiletoken"),
+            "Web {uri}: {body}"
+        );
+    }
+
+    // 2. Listings, search, recent, and graph hide `_profile.<alice>` completely from BobProxy.
+    let (status, ws_body) = send(api.clone(), "/workspaces".into(), Caller::BobProxy).await;
+    assert_eq!(status, StatusCode::OK);
+    let ws_json: serde_json::Value = serde_json::from_str(&ws_body).unwrap();
+    let ws_list = ws_json.as_array().unwrap();
+    assert_eq!(
+        ws_list.len(),
+        1,
+        "private-only workspace must be hidden from BobProxy: {ws_body}"
+    );
+    assert_eq!(ws_list[0]["workspace_name"], "default");
+    assert_eq!(
+        ws_list[0]["project_count"], 1,
+        "default workspace project_count must exclude _profile.<alice>: {ws_body}"
+    );
+
+    for (app, uri) in [
+        (api.clone(), "/projects"),
+        (api.clone(), "/projects?workspace=default"),
+        (api.clone(), "/search?q=sharedsearchneedle"),
+        (api.clone(), "/search?q=alicesecretprofiletoken"),
+        (api.clone(), "/graph"),
+        (
+            api.clone(),
+            "/workspaces/default/projects/scratch/pages/notes/index.md",
+        ),
+        (web.clone(), "/"),
+        (web.clone(), "/search?q=sharedsearchneedle"),
+        (web.clone(), "/search"),
+        (web.clone(), "/graph"),
+        (web.clone(), "/inbox"),
+        (web.clone(), "/w/default/scratch/p/notes/index.md"),
+    ] {
+        let (status, body) = send(app, uri.to_owned(), Caller::BobProxy).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert!(
+            !body.contains(&alice_profile_name),
+            "BobProxy leaked private profile name on {uri}: {body}"
+        );
+        assert!(
+            !body.contains("alicesecretprofiletoken"),
+            "BobProxy leaked private profile content on {uri}: {body}"
+        );
+    }
+
+    // Control: BobProxy's global API search still returns the `scratch` hit.
+    let (_, bob_search_body) = send(
+        api.clone(),
+        "/search?q=sharedsearchneedle".into(),
+        Caller::BobProxy,
+    )
+    .await;
+    let bob_hits: serde_json::Value = serde_json::from_str(&bob_search_body).unwrap();
+    assert_eq!(bob_hits.as_array().unwrap().len(), 1);
+    assert_eq!(bob_hits[0]["project"], "scratch");
+
+    // 3. Legitimate controls: Alice and Root read `_profile.<alice>` directly and in search/graph.
+    for who in [Caller::Alice, Caller::Root] {
+        let (status, body) = send(
+            api.clone(),
+            format!("/workspaces/default/projects/{alice_profile_name}/pages/profile/secret.md"),
+            who,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("alicesecretprofiletoken"));
+
+        let (status, body) = send(
+            web.clone(),
+            format!("/w/default/{alice_profile_name}/p/profile/secret.md"),
+            who,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("alicesecretprofiletoken"));
+
+        let (_, search_body) =
+            send(api.clone(), "/search?q=alicesecretprofiletoken".into(), who).await;
+        let hits: serde_json::Value = serde_json::from_str(&search_body).unwrap();
+        assert!(!hits.as_array().unwrap().is_empty(), "{search_body}");
+
+        let (_, graph_body) = send(api.clone(), "/graph".into(), who).await;
+        assert!(graph_body.contains(&alice_profile_name), "{graph_body}");
+    }
+}
+
 /// #708, second half on the web: bob can no longer read or search alice's
 /// repositories, but every listing, the graph, the workspace overview and a
 /// page's link panel still told him they existed and roughly what was in
@@ -5657,6 +5955,55 @@ async fn api_recent_incremental_paginates_over_120_pages_and_binds_cursor() {
         .unwrap();
     let json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn api_recent_incremental_continues_after_a_long_nested_path() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let directory = "section".repeat(16) + "/";
+    let long_path = format!("docs/{}first.md", directory.repeat(20));
+    assert!(long_path.len() > 2048);
+    // Seed via the writer so the cursor regression does not depend on the
+    // host filesystem supporting this total path length.
+    for path in [long_path.as_str(), "other.md"] {
+        store
+            .writer
+            .upsert_page(new_page(ws, proj, path, "Page", "Body"))
+            .await
+            .unwrap();
+    }
+
+    let app = api_router(store.reader.clone(), wiki);
+    let base = "/workspaces/default/projects/scratch/recent";
+    let (status, body) = get_body(
+        &app,
+        &format!("{base}?updated_since=2000-01-01T00:00:00Z&limit=1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first: Value = serde_json::from_str(&body).unwrap();
+    let pages = first["pages"].as_array().unwrap();
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0]["path"], long_path);
+    let cursor = first["next_cursor"].as_str().unwrap();
+
+    let (status, body) = get_body(&app, &format!("{base}?cursor={cursor}&limit=1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let last: Value = serde_json::from_str(&body).unwrap();
+    let pages = last["pages"].as_array().unwrap();
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0]["path"], "other.md");
+    assert_eq!(last["next_cursor"], Value::Null);
 }
 
 #[tokio::test]
@@ -6921,12 +7268,17 @@ async fn header_search_carries_the_current_project() {
     }
 }
 
-/// Projects come back newest first; the selector still shows one group per
-/// workspace, in name order, even when recency interleaves the workspaces.
+/// The selector groups and orders projects by name, including projects
+/// with no activity.
 #[tokio::test]
 async fn search_page_scope_selector_groups_each_workspace_once() {
     let (_tmp, store, wiki) = setup().await;
-    for (workspace, project) in [("aaa", "one"), ("zzz", "two"), ("aaa", "three")] {
+    for (workspace, project, has_page) in [
+        ("aaa", "one", true),
+        ("zzz", "two", true),
+        ("aaa", "two", false),
+        ("aaa", "three", true),
+    ] {
         let ws = store
             .writer
             .get_or_create_workspace(workspace)
@@ -6937,9 +7289,11 @@ async fn search_page_scope_selector_groups_each_workspace_once() {
             .get_or_create_project(ws, project, None)
             .await
             .unwrap();
-        wiki.write_page(wiki_req(ws, proj, "notes/a.md", "# A\n\nbody"))
-            .await
-            .unwrap();
+        if has_page {
+            wiki.write_page(wiki_req(ws, proj, "notes/a.md", "# A\n\nbody"))
+                .await
+                .unwrap();
+        }
     }
     let app = router(store.reader.clone(), wiki.clone());
 
@@ -6961,7 +7315,8 @@ async fn search_page_scope_selector_groups_each_workspace_once() {
     };
     assert!(pos(r#"label="aaa""#) < pos(r#"label="zzz""#));
     assert!(pos(r#"value="aaa/one""#) < pos(r#"value="aaa/three""#));
-    assert!(pos(r#"value="aaa/three""#) < pos(r#"label="zzz""#));
+    assert!(pos(r#"value="aaa/three""#) < pos(r#"value="aaa/two""#));
+    assert!(pos(r#"value="aaa/two""#) < pos(r#"label="zzz""#));
 }
 
 #[tokio::test]

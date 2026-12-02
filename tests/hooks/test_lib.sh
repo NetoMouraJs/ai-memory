@@ -245,6 +245,21 @@ assert_eq "extract cwd from cursor workspace_roots" "/home/u/cur" \
 PAYLOAD_CURSOR_TOOL='{"session_id":"x","cwd":"","hook_event_name":"postToolUse","workspace_roots":["/home/u/cur"]}'
 assert_eq "extract cwd falls through cursor empty cwd" "/home/u/cur" \
     "$(ai_memory_extract_cwd "$PAYLOAD_CURSOR_TOOL")"
+# Cursor tool events with a non-empty per-command `cwd` alongside
+# `workspace_roots` must prefer `workspace_roots[0]`, falling back to `cwd`
+# only when `workspace_roots` is missing or empty (#2546).
+PAYLOAD_CURSOR_TOOL_CWD='{"session_id":"x","cwd":"/home/u/.config/foo","hook_event_name":"postToolUse","cursor_version":"2026.11.01","workspace_roots":["/checkouts/repo-a"]}'
+assert_eq "extract cwd prefers cursor workspace_roots over tool cwd" "/checkouts/repo-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_CURSOR_TOOL_CWD")"
+PAYLOAD_CURSOR_SHELL_CWD='{"session_id":"x","cwd":"/home/u/.config/foo","hook_event_name":"beforeShellExecution","cursor_version":"2026.11.01","workspace_roots":["/checkouts/repo-a"]}'
+assert_eq "extract cwd prefers cursor workspace_roots over shell cwd" "/checkouts/repo-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_CURSOR_SHELL_CWD")"
+PAYLOAD_CURSOR_EMPTY_ROOTS_CWD='{"session_id":"x","cwd":"/home/u/.config/foo","hook_event_name":"postToolUse","cursor_version":"2026.11.01","workspace_roots":[]}'
+assert_eq "extract cwd falls back to cwd when cursor workspace_roots is empty" "/home/u/.config/foo" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_CURSOR_EMPTY_ROOTS_CWD")"
+PAYLOAD_NON_CURSOR_BOTH='{"session_id":"x","cwd":"/home/u/.config/foo","workspace_roots":["/checkouts/repo-a"]}'
+assert_eq "extract cwd keeps cwd for non-cursor payload" "/home/u/.config/foo" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_NON_CURSOR_BOTH")"
 # A large tool result must not make extraction quadratic in the payload
 # size: `${payload#*"key"}` pinned a CPU for minutes at a few hundred KB (#870).
 BIG=$(awk 'BEGIN { for (i = 0; i < 262144; i++) printf "x" }')
@@ -407,6 +422,15 @@ PS_HOME_STATIC=$(grep -Fq '$userHome = if ($env:HOME)' hooks/lib/ai-memory-hook.
     && ! grep -Eq '\$home[[:space:]]*=' hooks/lib/ai-memory-hook.ps1 \
     && printf 'ok' || printf 'missing')
 assert_eq "powershell marker helper avoids read-only HOME" "ok" "$PS_HOME_STATIC"
+
+# #2180: the launcher's automation stamp must reach the server from both
+# bundles, or a Windows automation session's prompts are harvested into the
+# operator's cross-project profile. Static, like the other PowerShell pins.
+PS_SESSION_ORIGIN_STATIC=$(grep -Fq 'session_origin=automation' hooks/_lib.sh \
+    && grep -Fq '$env:AI_MEMORY_SESSION_ORIGIN.Trim() -ceq '\''automation'\''' hooks/lib/ai-memory-hook.ps1 \
+    && grep -Fq 'session_origin=automation' hooks/lib/ai-memory-hook.ps1 \
+    && printf 'ok' || printf 'missing')
+assert_eq "both hook bundles forward an automation session origin" "ok" "$PS_SESSION_ORIGIN_STATIC"
 # The guard's own behaviour is exercised by the Windows-only Rust test
 # (`powershell_server_routed.rs`); this pins that the hook entry point calls
 # it before it builds the query, on every platform the shell suite runs.
@@ -665,22 +689,21 @@ assert_eq "session origin rides with the managed run" \
     "&managed_run=r1&session_origin=automation" \
     "$(AI_MEMORY_RUN_ID=r1 AI_MEMORY_SESSION_ORIGIN=automation ai_memory_managed_qs)"
 
-# `[handoff] deliver_on_session_start = false` is sent as &handoff=0 only when
-# explicitly falsy, and a [handoff]-only marker is a settings boundary.
-mkdir -p "$TMP/handoff-off/inner" "$TMP/handoff-on"
+mkdir -p "$TMP/handoff-off/inner" "$TMP/handoff-on" "$TMP/ps-handoff-empty"
 printf 'workspace = "outer"\n' >"$TMP/handoff-off/.ai-memory.toml"
 printf '[handoff]\ndeliver_on_session_start = "false"\n' >"$TMP/handoff-off/inner/.ai-memory.toml"
 printf '[handoff]\ndeliver_on_session_start = true\n' >"$TMP/handoff-on/.ai-memory.toml"
+printf 'workspace = "outer"\n[handoff]\ndeliver_on_session_start = ""\n' >"$TMP/ps-handoff-empty/.ai-memory.toml"
 assert_eq "handoff-only marker is a settings boundary" \
     "$TMP/handoff-off/inner/.ai-memory.toml" "$(ai_memory_find_settings_marker "$TMP/handoff-off/inner")"
 assert_eq "marker_qs forwards the [handoff] opt-out" \
     "&cwd=$(ai_memory_url_encode "$TMP/handoff-off/inner")&profile_contribute=1&profile_consume=1&handoff=0" \
     "$(ai_memory_marker_qs "$TMP/handoff-off/inner")"
-assert_eq "marker_qs omits handoff for a sibling project and for a truthy value" \
+assert_eq "marker_qs omits handoff for a sibling project without the key" \
     "&cwd=$(ai_memory_url_encode "$TMP/handoff-off")&workspace=outer&profile_contribute=1&profile_consume=1" \
     "$(ai_memory_marker_qs "$TMP/handoff-off")"
-assert_eq "marker_qs omits handoff when deliver_on_session_start is true" \
-    "&cwd=$(ai_memory_url_encode "$TMP/handoff-on")&profile_contribute=1&profile_consume=1" \
+assert_eq "marker_qs forwards a declared handoff opt-in" \
+    "&cwd=$(ai_memory_url_encode "$TMP/handoff-on")&profile_contribute=1&profile_consume=1&handoff=1" \
     "$(ai_memory_marker_qs "$TMP/handoff-on")"
 # [recovery] uses the same key without opting out of handoffs.
 mkdir -p "$TMP/recovery-off/inner" "$TMP/recovery-on"
@@ -692,8 +715,8 @@ assert_eq "recovery-only marker is a settings boundary" \
 assert_eq "marker_qs forwards recovery without disabling handoff" \
     "&cwd=$(ai_memory_url_encode "$TMP/recovery-off/inner")&profile_contribute=1&profile_consume=1&recovery=0" \
     "$(ai_memory_marker_qs "$TMP/recovery-off/inner")"
-assert_eq "marker_qs omits recovery for a truthy value" \
-    "&cwd=$(ai_memory_url_encode "$TMP/recovery-on")&profile_contribute=1&profile_consume=1" \
+assert_eq "marker_qs forwards a declared recovery opt-in" \
+    "&cwd=$(ai_memory_url_encode "$TMP/recovery-on")&profile_contribute=1&profile_consume=1&recovery=1" \
     "$(ai_memory_marker_qs "$TMP/recovery-on")"
 printf '[handoff]\ndeliver_on_session_start = false\n[recovery]\ndeliver_on_session_start = false\n' >"$TMP/recovery-on/.ai-memory.toml"
 assert_eq "marker_qs forwards independent handoff and recovery opt-outs" \
@@ -717,11 +740,11 @@ assert_eq "the session-start briefing query ignores the subagent opt-in" \
 assert_eq "the subagent briefing query ignores the session-start opt-in" \
     "" "$(ai_memory_subagent_briefing_qs "$TMP/session-brief-only")"
 HF_PS=$(grep -q 'deliver_on_session_start' hooks/lib/ai-memory-hook.ps1 \
-    && grep -q '&handoff=0' hooks/lib/ai-memory-hook.ps1 \
-    && grep -q '&recovery=0' hooks/lib/ai-memory-hook.ps1 \
+    && grep -Fq '&handoff=$handoffValue' hooks/lib/ai-memory-hook.ps1 \
+    && grep -Fq '&recovery=$recoveryValue' hooks/lib/ai-memory-hook.ps1 \
     && grep -q 'Get-AiMemoryTomlScopedFlag' hooks/lib/ai-memory-hook.ps1 \
     && printf 'ok' || printf 'missing')
-assert_eq "powershell marker query forwards independent delivery opt-outs (static)" "ok" "$HF_PS"
+assert_eq "powershell marker query forwards delivery values (static)" "ok" "$HF_PS"
 PSH=""
 if command -v pwsh >/dev/null 2>&1; then
     PSH=$(command -v pwsh)
@@ -753,9 +776,23 @@ if [ -n "$PSH" ]; then
         *) PS_RECOVERY="got: $PS_REC_QS" ;;
     esac
     case "$PS_REC_QS" in
-        *"&handoff="*) PS_RECOVERY="unexpected handoff opt-out: $PS_REC_QS" ;;
+        *"&handoff="*) PS_RECOVERY="unexpected handoff value: $PS_REC_QS" ;;
     esac
     assert_eq "powershell forwards recovery without disabling handoff" "ok" "$PS_RECOVERY"
+fi
+if [ -n "$PSH" ]; then
+    PS_HAND_CWD=$(host_path "$TMP/handoff-on")
+    PS_HAND_QS=$(HOME="$TMP" "$PSH" -NoProfile -ExecutionPolicy Bypass -Command \
+        ". '$PS_LIB'; Get-AiMemoryMarkerQuery -Cwd '$PS_HAND_CWD'")
+    assert_eq "powershell forwards a declared handoff opt-in" \
+        "&cwd=$(ai_memory_url_encode "$PS_HAND_CWD")&profile_contribute=1&profile_consume=1&handoff=1" \
+        "$PS_HAND_QS"
+    PS_EMPTY_CWD=$(host_path "$TMP/ps-handoff-empty")
+    PS_EMPTY_QS=$(HOME="$TMP" "$PSH" -NoProfile -ExecutionPolicy Bypass -Command \
+        ". '$PS_LIB'; Get-AiMemoryMarkerQuery -Cwd '$PS_EMPTY_CWD'")
+    assert_eq "powershell treats an exact empty delivery value as absent" \
+        "&cwd=$(ai_memory_url_encode "$PS_EMPTY_CWD")&workspace=outer&profile_contribute=1&profile_consume=1" \
+        "$PS_EMPTY_QS"
 fi
 if [ -n "$PSH" ]; then
     PS_SUB_CWD=$(host_path "$TMP/subagent-only/inner")
@@ -2086,6 +2123,20 @@ run_devin_hook hooks/devin/session-end.sh "$DEVIN_BARE" "   	" set ""
 assert_eq "devin sh whitespace pin clears slot on session-end" "missing" \
     "$([ -e "$DEVIN_SLOT" ] && printf present || printf missing)"
 
+printf '  new-slot \r\n' >"$DEVIN_SLOT"
+printf ' old-slot\r\n' >"$DEVIN_SLOT.retired"
+run_devin_hook hooks/devin/post-tool-use.sh "$DEVIN_BARE"
+assert_eq "devin sh keeps a fallback after a different ID is retired" "yes" \
+    "$(curl_hook_lines | grep -Fq '&session_id=new-slot' && printf yes || printf no)"
+printf '  new-slot \r\n' >"$DEVIN_SLOT.retired"
+run_devin_hook hooks/devin/post-tool-use.sh "$DEVIN_BARE"
+_am_after_retirement=$(ai_memory_read_session_id "$DEVIN_SLOT")
+assert_eq "devin sh replaces a retired fallback" "yes" \
+    "$([ "${_am_after_retirement#devin-}" != "$_am_after_retirement" ] && printf yes || printf no)"
+assert_eq "devin sh atomic fallback leaves no temp file" "none" \
+    "$(find "$(dirname "$DEVIN_SLOT")" -name 'devin-session-id.tmp.*' | head -n 1 | grep -q . && printf leftover || printf none)"
+rm -f "$DEVIN_SLOT.retired"
+
 # 5. Every Devin POSIX script forwards payloads consistently.
 DEVIN_SCRIPT_COUNT=0
 for _am_devin_script in hooks/devin/*.sh; do
@@ -2153,6 +2204,40 @@ if [ -n "$PSH" ]; then
     ps_devin_hook session-end "$PS_NATIVE" "ps-pin-1" set external
     assert_eq "powershell devin pinned native owned end clears slot" "missing" \
         "$([ -e "$PS_DEVIN_SLOT" ] && printf present || printf missing)"
+
+    PS_ORIGIN_LOG="$TMP/ps-session-origin.log"
+    ps_origin_hook() {
+        _po_set="$1"; _po_val="${2-}"
+        rm -f "$PS_ORIGIN_LOG"
+        printf '%s' "$PS_NATIVE" | (
+            unset AI_MEMORY_SESSION_ID AI_MEMORY_CAPTURE_OWNER AI_MEMORY_SESSION_ORIGIN
+            if [ "$_po_set" = "set" ]; then
+                AI_MEMORY_SESSION_ORIGIN="$_po_val"
+                export AI_MEMORY_SESSION_ORIGIN
+            fi
+            HOME="$TMP"
+            USERPROFILE="$TMP"
+            AI_MEMORY_DATA_DIR="$(host_path "$TMP/ps-origin-data")"
+            AI_MEMORY_TEST_LOG="$(host_path "$PS_ORIGIN_LOG")"
+            export HOME USERPROFILE AI_MEMORY_DATA_DIR AI_MEMORY_TEST_LOG
+            "$PSH" -NoProfile -ExecutionPolicy Bypass -Command \
+                ". '$PS_LIB'; function Invoke-WebRequest { param([switch] \$UseBasicParsing, [switch] \$NoProxy, [int] \$TimeoutSec, [int] \$MaximumRedirection, [string] \$Method = 'Get', [string] \$Uri, \$Headers, [string] \$ContentType, \$Body) Add-Content -LiteralPath \$env:AI_MEMORY_TEST_LOG -Value ('{0} {1}' -f \$Method.ToUpperInvariant(), \$Uri); return \$null }; Invoke-AiMemoryHook -Event 'user-prompt' -Agent 'codex'"
+        ) >/dev/null 2>&1 || true
+    }
+    ps_origin_hook set "automation"
+    assert_eq "powershell forwards AI_MEMORY_SESSION_ORIGIN=automation" "yes" \
+        "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq '&session_origin=automation' && printf yes || printf no)"
+    ps_origin_hook set " automation "
+    assert_eq "powershell trims outer whitespace on AI_MEMORY_SESSION_ORIGIN" "yes" \
+        "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq '&session_origin=automation' && printf yes || printf no)"
+    for _po_neg in "Automation" "auto mation" "interactive"; do
+        ps_origin_hook set "$_po_neg"
+        assert_eq "powershell rejects AI_MEMORY_SESSION_ORIGIN=$_po_neg" "no" \
+            "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq 'session_origin=' && printf yes || printf no)"
+    done
+    ps_origin_hook unset
+    assert_eq "powershell omits session_origin when AI_MEMORY_SESSION_ORIGIN is unset" "no" \
+        "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq 'session_origin=' && printf yes || printf no)"
 fi
 
 # --- summary ----------------------------------------------------------

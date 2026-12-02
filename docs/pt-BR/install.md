@@ -1069,12 +1069,13 @@ dupla**: ative primeiro no servidor e depois no cliente:
 1. **Servidor:** defina `capture_assistant = true` no
    `<data_dir>/config.toml` ativo (ou no arquivo TOML configurado do serviço), ou defina
    `AI_MEMORY_CAPTURE_ASSISTANT=true`, reiniciando em seguida o `ai-memory serve`.
-2. **Cliente:** reinstale os hooks do Claude Code (ou Codex) com a flag:
+2. **Cliente:** reinstale os hooks do seu agente com a flag:
 
    ```bash
    ai-memory install-hooks --agent claude-code --capture-assistant --apply
-   # Codex is supported too — its Stop payload carries last_assistant_message:
    ai-memory install-hooks --agent codex --capture-assistant --apply
+   ai-memory install-hooks --agent opencode --capture-assistant --apply
+   ai-memory install-hooks --agent pi --capture-assistant --apply
    ```
 
 O cliente higieniza (padrões embutidos) e trunca o trecho antes que ele
@@ -1082,12 +1083,17 @@ toque o spool ou a rede; o servidor limpa novamente com seus padrões `[sanitize
 antes de armazenar. Se qualquer um dos lados estiver desligado, ou o marcador estiver malformado, o Stop
 permanece vazio. Executar novamente `install-hooks` sem `--capture-assistant` preserva
 uma opção já ativada. Para removê-la, execute `ai-memory uninstall --only hooks
---apply --yes` e reinstale sem a flag. `--capture-assistant` é aceito apenas para Claude Code, Codex e
-OpenCode 2 (`--agent opencode2`) em uma plataforma de hook nativa; em qualquer outro agente ou no fallback em script, o
-instalador o recusa em vez de ativar algo que não surtirá efeito. O texto do assistente é
-sensível em termos de privacidade. Leia as notas em `SECURITY.md` sobre o que ele pode conter e para onde
-ele flui (prompts de consolidação/revisão e para fora, para um provedor LLM em nuvem, se houver um
-configurado) antes de ativá-lo.
+--apply --yes` e reinstale sem a flag. `--capture-assistant` é aceito em plataformas de hooks
+nativas para Claude Code, Codex, OpenCode 2 (`--agent opencode`, ou `--agent opencode2`
+sem sondagem) e Pi (`--agent pi`).
+O instalador recusa a opção para outros agentes ou quando usa scripts de compatibilidade.
+O Pi obtém a resposta de forma diferente dos demais — ele não tem um campo bruto do
+assistente, então sua extensão lê a mensagem final `role: "assistant"` da sessão salva e
+a envia via pipe pelo binário nativo `ai-memory hook` (nunca pelo HTTP próprio da
+extensão), que é o único caminho que executa o sanitizador.
+O texto do assistente é sensível em termos de privacidade. Leia as notas em
+`SECURITY.md` sobre o que ele pode conter e onde é usado (prompts de consolidação e
+revisão, além do envio ao provedor LLM em nuvem quando configurado) antes de ativá-lo.
 
 A atualização do binário é suficiente para instalações nativas do Claude Code, e eventos
 pendentes em spool são drenados com o campo bruto removido também. O wrapper Docker
@@ -1523,10 +1529,11 @@ que a reinstalação adicione `SessionStart`.
 
 ### Devin CLI
 
-Devin usa `~/.devin/config.json` para servidores MCP e `~/.devin/hooks.v1.json`
-para hooks de ciclo de vida por padrão. Se você preferir um único arquivo combinado de configuração do Devin,
-passe `--config-file ~/.devin/config.json` para `install-hooks`; ai-memory então
-mescla as entradas de hook sob a chave `hooks` daquele arquivo.
+O Devin mantém a configuração em nível de usuário em `~/.config/devin/` no
+Linux/macOS/WSL (`%APPDATA%\devin\` no Windows): `mcp_config.json` para
+servidores MCP e a chave `hooks` em `config.json` para hooks de ciclo de vida.
+Para hooks em nível de projeto, passe `--config-file .devin/hooks.v1.json` para
+`install-hooks`; o ai-memory então grava o mapa plano de eventos do projeto.
 
 ```bash
 ai-memory install-mcp --client devin --apply \
@@ -2317,8 +2324,95 @@ sob o `HERMES_HOME` de um perfil é visto apenas quando o comando é executado c
 Para MCP, `ai-memory install-mcp --client hermes` imprime uma entrada `mcp_servers:`
 para o mesmo arquivo (consulte [mcp-install.md](mcp-install.md#hermes-agent)). O Hermes
 não lê instruções de servidores MCP, portanto instale também as skills:
-`ai-memory install-skills --scope global --agent hermes` as grava em
-`~/.hermes/skills`. Nenhum workstream gerenciado (`ai-memory run hermes`) é reivindicado.
+`ai-memory install-skills --scope global --agent hermes` as grava no diretório
+`skills/` da home do Hermes (`$HERMES_HOME`, ou `%LOCALAPPDATA%\hermes` no
+Windows e `~/.hermes` nos demais sistemas). Nenhum workstream gerenciado
+(`ai-memory run hermes`) é reivindicado.
+
+#### Hermes em contêiner (Docker Compose)
+
+Como o Hermes executa cada comando de hook configurado diretamente em seu
+próprio namespace de processo (`shlex.split`, sem shell), o binário da CLI
+`ai-memory` precisa estar presente **dentro do contêiner do Hermes** tanto ao
+gerar o trecho quanto em cada chamada `/hook` em tempo de execução. A forma
+mais simples é um `COPY` multi-stage na imagem do Hermes (ou um contêiner de
+inicialização populando um volume compartilhado):
+
+```dockerfile
+# Dockerfile do Hermes
+FROM nousresearch/hermes-agent:latest
+COPY --from=akitaonrails/ai-memory:latest /usr/local/bin/ai-memory /usr/local/bin/ai-memory
+```
+
+Aponte o serviço do Hermes para o serviço `ai-memory` na rede do Compose,
+inclua o hostname `ai-memory` em `AI_MEMORY_ALLOWED_HOSTS` no servidor e
+monte o volume do Hermes no `HERMES_HOME` da imagem (`/opt/data`). Mantenha
+o `AI_MEMORY_DATA_DIR` do cliente nesse mesmo volume gravável para preservar
+a configuração do agente e o spool de hooks ao recriar o contêiner.
+
+```yaml
+services:
+  ai-memory:
+    image: akitaonrails/ai-memory:latest
+    environment:
+      AI_MEMORY_AUTH_TOKEN: "${AI_MEMORY_AUTH_TOKEN}"
+      AI_MEMORY_ALLOWED_HOSTS: "localhost,127.0.0.1,::1,host.docker.internal,ai-memory"
+    volumes:
+      - ai-memory-data:/data
+
+  hermes:
+    build: ./hermes
+    command: ["gateway", "run"]
+    depends_on:
+      - ai-memory
+    environment:
+      AI_MEMORY_SERVER_URL: "http://ai-memory:49374"
+      AI_MEMORY_AUTH_TOKEN: "${AI_MEMORY_AUTH_TOKEN}"
+      AI_MEMORY_DATA_DIR: "/opt/data/ai-memory-client"
+    volumes:
+      - hermes-home:/opt/data
+      - ./my-repo:/workspace
+
+volumes:
+  ai-memory-data:
+  hermes-home:
+```
+
+Execute `install-hooks --apply` (que persiste `/opt/data/ai-memory-client/auth-token`
+com permissão `0600` tanto para os hooks quanto para o `mcp-bridge`, de modo que
+o bloco `hooks:` impresso omita `--auth-token` e o ambiente MCP higienizado pelo
+Hermes continue autenticado), `install-mcp` e `install-skills` como o usuário
+`hermes` dentro do contêiner para que os comandos gerados registrem
+`/usr/local/bin/ai-memory` e `http://ai-memory:49374`:
+
+```bash
+docker compose exec -u hermes hermes ai-memory install-hooks --agent hermes --apply
+docker compose exec -u hermes hermes ai-memory install-mcp --client hermes
+docker compose exec -u hermes hermes ai-memory install-skills --scope global --agent hermes
+```
+
+Cole os blocos `hooks:` e `mcp_servers:` impressos em `/opt/data/config.yaml` e
+aprove os hooks uma vez (`hermes --accept-hooks chat` ou
+`HERMES_ACCEPT_HOOKS=1`).
+
+**Trade-offs de escopo em servidor remoto e `ignore_paths` em contêineres:**
+
+- **Escopo explícito de projeto:** Pontos de montagem genéricos como
+  `/workspace` ou `/app` são idênticos entre contêineres. Inclua um
+  `.ai-memory.toml` explícito (`workspace` + `project`) na raiz de cada
+  repositório montado (ou em `<Hermes home>/profiles/<name>/.ai-memory.toml`
+  por perfil de gateway) para que checkouts sem remote git — ou repositórios
+  distintos montados em `/workspace` — não colapsem em um único projeto
+  `workspace`.
+- **Filtragem de caminhos (`ignore_paths`):** `[capture] ignore_paths` no
+  `.ai-memory.toml` é avaliado localmente pelo cliente nativo `ai-memory hook`
+  dentro do contêiner do Hermes contra os caminhos vistos pelo Hermes; o
+  contêiner remoto do servidor `ai-memory` não inspeciona o sistema de arquivos
+  do Hermes. Mantenha `[capture] ignore_paths` no `.ai-memory.toml` visível
+  dentro do workspace do contêiner do Hermes (usando globs relativos ao
+  repositório quando o mesmo checkout também for aberto no host, e espelhando
+  quaisquer exclusões tanto na configuração visível ao contêiner do Hermes
+  quanto em checkouts locais do host/servidor).
 
 ### OpenCode
 
@@ -2560,6 +2654,31 @@ que roteiam cada chamada para o projeto atual e a captura de ciclo de vida
 permanecem os mesmos. A saída de pré-visualização e todo `--apply` posterior (inclusive a atualização que o
 `ai-memory upgrade` executa) leem a mesma configuração, de modo que regenerar mantém a sua
 escolha. Volte para `direct`, ou remova-a, para retornar ao padrão.
+
+#### Ferramentas seletivas diretas/adiadas do Pi (`pi_direct_tools`)
+
+Para manter um pequeno conjunto de ferramentas do ai-memory declaradas
+diretamente para o modelo enquanto adia os demais esquemas atrás do
+`tool_search` do Pi, defina `pi_direct_tools` no `config.toml` (ou
+`AI_MEMORY_PI_DIRECT_TOOLS` como um array JSON) e regenere a extensão:
+
+```toml
+pi_direct_tools = ["memory_query", "memory_briefing"]
+```
+
+```bash
+ai-memory install-hooks --agent pi --apply
+```
+
+As ferramentas listadas são registradas com `exposure: "direct"`, todas as
+demais ferramentas do ai-memory são registradas com `exposure: "deferred"`, uma
+dica concisa em `promptGuidelines` é anexada uma vez para que o modelo saiba
+usar `tool_search` para ferramentas de memória adiadas, e `session_start` ativa
+`tool_search` quando o Pi expõe `getActiveTools`/`setActiveTools`. Defina
+`pi_direct_tools = []` para adiar todas as ferramentas do ai-memory mantendo a
+ativação de `tool_search`. `pi_direct_tools` é mutuamente exclusivo com
+`pi_tool_exposure = "codemode"`. Remova a chave para voltar à saída padrão da
+extensão.
 
 ### Montagens bind vs docker cp
 
@@ -2982,7 +3101,7 @@ Nenhum plugin dedicado do mise ou entrada em registro
 é necessário; o backend funciona para qualquer repositório cujos artefatos de
 release sigam essa convenção de nomenclatura. Por padrão o mise também retém
 a versão mais recente por uma curta janela de segurança
-([`minimum_release_age`](https://mise.jdx.dev/dev-tools/github-backend.html)),
+([`minimum_release_age`](https://mise.jdx.dev/configuration/settings.html#minimum_release_age)),
 portanto uma tag recém-lançada pode resolver para a versão anterior por um dia ou mais;
 fixe uma tag exata com `mise use -g github:akitaonrails/ai-memory@1.30.0` para
 contornar isso.
@@ -3419,6 +3538,58 @@ ids atuais. Chaves são criadas no
 [console do FutureInfra](https://futureinfra.ai/console/?screen=ai-router). Este
 exemplo configura apenas o LLM; configure embeddings separadamente.
 
+O [Standard Compute](https://standardcompute.com) é um gateway de LLM compatível
+com a OpenAI e também usa o provedor `openai-compat` existente. Informe uma
+chave de API do Standard Compute:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://api.stdcmpt.com/v1
+-e AI_MEMORY_LLM_MODEL=standardcompute
+-e LLM_API_KEY="$STANDARDCOMPUTE_API_KEY"
+```
+
+O id de modelo `standardcompute` é roteado: cada requisição segue para um modelo
+capaz dentre os que você habilitou. Para fixar um modelo específico, use um id de
+`GET https://api.stdcmpt.com/v1/models`. Consulte a
+[documentação do Standard Compute](https://docs.standardcompute.com) para detalhes.
+Este exemplo configura apenas o LLM; configure embeddings separadamente.
+
+O [LLMTR](https://llmtr.com) é um gateway pré-pago de LLM compatível com a OpenAI
+e também usa o provedor `openai-compat` existente. Crie uma chave em
+https://llmtr.com/dashboard/keys e passe-a pela credencial genérica de
+compatibilidade:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://llmtr.com/v1
+-e AI_MEMORY_LLM_MODEL=qwen/qwen3.8-flash
+-e LLM_API_KEY="$LLMTR_API_KEY"
+```
+
+Ids de modelo usam o formato `vendor/model`, por exemplo `qwen/qwen3.8-flash` ou
+`anthropic/claude-sonnet-5.5`; `GET https://llmtr.com/v1/models` é público e lista
+os ids atuais. Alguns modelos dessa listagem suportam apenas a API Responses,
+portanto escolha um cujo `supported_endpoints` inclua `/v1/chat/completions`.
+Este exemplo configura apenas o LLM; configure embeddings separadamente.
+
+O [Morse](https://trymorse.ai/inference) é um gateway de LLM compatível com a
+OpenAI e também usa o provedor `openai-compat` existente. Crie uma chave em
+https://console.trymorse.ai e passe-a pela credencial genérica de compatibilidade:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://inference.trymorse.ai/v1
+-e AI_MEMORY_LLM_MODEL=deepseek/deepseek-v4.1-flash
+-e LLM_API_KEY="$MORSE_API_KEY"
+```
+
+Ids de modelo usam o formato `vendor/model`, por exemplo `z-ai/glm-5.3` ou
+`qwen/qwen3-coder`; `GET https://inference.trymorse.ai/v1/models` é público e
+lista os ids atuais. Consulte a [documentação do Morse](https://trymorse.ai/inference/docs)
+para detalhes. Este exemplo configura apenas o LLM; configure embeddings
+separadamente.
+
 Chamadas estruturadas compatíveis com OpenAI usam o JSON Schema da operação por padrão:
 
 ```bash
@@ -3648,7 +3819,7 @@ Raízes de destino de skills padrão:
 | Scope | `--agent claude-code` | `--agent agents` | `--agent devin` | `--agent grok` | `--agent copilot-cli` | `--agent hermes` | `--agent antigravity` |
 |---|---|---|---|---|---|---|---|
 | `project` | `.claude/skills` | `.agents/skills` | `.devin/skills` | `.grok/skills` | `.github/skills` | `.hermes/skills` | `.agents/skills` |
-| `global` | `~/.claude/skills` | `~/.agents/skills` | Windows: `%APPDATA%\devin\skills`; não-Windows: `~/.devin/skills` | `$GROK_HOME/skills` (padrão `~/.grok/skills`), mais a regra de primeiro turno `$GROK_HOME/rules/ai-memory-handoff.md` | `$COPILOT_HOME/skills` (padrão `~/.copilot/skills`) | `~/.hermes/skills` | ambos `~/.gemini/config/skills` (Antigravity App e IDE) e `~/.gemini/antigravity-cli/skills` (Antigravity CLI) |
+| `global` | `~/.claude/skills` | `~/.agents/skills` | Windows: `%APPDATA%\devin\skills`; não-Windows: `~/.config/devin/skills` | `$GROK_HOME/skills` (padrão `~/.grok/skills`), mais a regra de primeiro turno `$GROK_HOME/rules/ai-memory-handoff.md` | `$COPILOT_HOME/skills` (padrão `~/.copilot/skills`) | `~/.hermes/skills` | ambos `~/.gemini/config/skills` (Antigravity App e IDE) e `~/.gemini/antigravity-cli/skills` (Antigravity CLI) |
 
 Cada skill gerenciada é gravada como `<root>/<skill-name>/SKILL.md`.
 
@@ -4074,6 +4245,37 @@ o binário seja genuíno. Aponte apenas para origens que você controla. Prefira
 base `https://`; uma base puramente `http://` não possui proteção de trânsito, de modo que um
 invasor on-path pode substituir tanto o arquivo compactado quanto seu checksum correspondente.
 Cada corpo de resposta é limitado a 128 MiB.
+
+### Arquivos de hook após uma atualização
+
+`ai-memory upgrade` reescreve os scripts de hook e as integrações geradas que ele
+instalou quando uma release os altera; é o único caminho de atualização que faz
+isso. Todas as outras formas de atualização mantêm os arquivos instalados na
+versão antiga:
+
+- instalações gerenciadas por pacote (Homebrew, AUR, Scoop, Nix, `/usr`), que o
+  `upgrade` recusa e entrega ao gerenciador de pacotes;
+- um binário copiado no lugar à mão, que nunca toca a árvore de hooks;
+- instalações de hooks com escopo de projeto, que ficam em cada checkout em vez
+  da árvore de hooks do diretório de dados.
+
+Depois de qualquer uma delas, execute o instalador para cada agente cujos hooks
+você usa:
+
+```bash
+ai-memory install-hooks --agent <agent> --apply
+# instalação com escopo de projeto, em cada checkout:
+ai-memory install-hooks --agent <agent> --apply --scope project
+```
+
+Isso importa quando o `.ai-memory.toml` de um projeto define `[handoff]
+deliver_on_session_start = true` ou `[recovery] deliver_on_session_start =
+true` para sobrepor um `false` do servidor, como descrito em
+[marker-file.md](marker-file.md): os clientes atuais enviam o valor declarado
+(`handoff=1` / `recovery=1`), enquanto um arquivo de hook antigo envia apenas o
+opt-out `0` e a sobreposição do projeto não tem efeito. Um marcador definido
+como `false` continua funcionando sem a atualização, porque arquivos antigos já
+enviam `0`.
 
 ### Contêiner do servidor executado por você mesmo, cliente nativo no host
 
