@@ -268,7 +268,7 @@ cli-help-root-install-hooks-apply-help = { "**Mutate** the selected agent's hook
 cli-help-root-install-hooks-config-file-help = { "Override the settings/plugin/extension path for the selected agent. For OpenClaw this is the generated plugin package directory; for Cline CLI it is the hook directory" }
 cli-help-root-install-hooks-scope-help = { "Where to write the hook configuration. For Claude Code, `project` targets the repository's `.claude/settings.local.json` (at the git root when available) and ignores `CLAUDE_CONFIG_DIR`. For Cline CLI, it targets `.cline/hooks` in the current checkout. Cannot be combined with `--config-file`, which names the target path directly" }
 cli-help-root-install-hooks-project-strategy-help = { "Default project strategy to bake into the installed hooks. `repo-root` makes every session resolve its project from the main git repo root (collapsing subdirectories and worktrees) without a per-repo `.ai-memory.toml` marker. A marker's own `project_strategy` still wins. `basename` bakes nothing and is identical to prior behavior. Omitting the flag leaves it unset: an `--apply` re-run then preserves whatever strategy an earlier `--apply` baked, so a bare re-apply (e.g. the auto-refresh in `ai-memory upgrade`) does not silently revert `repo-root` back to `basename`" }
-cli-help-root-install-hooks-capture-assistant-help = { "Capture a sanitized excerpt of the assistant's final turn through the native Stop hook. Supported for Claude Code, Codex and OpenCode 2 on a native platform; the server must also set `capture_assistant = true`. A bare re-apply preserves an existing opt-in. Default off" }
+cli-help-root-install-hooks-capture-assistant-help = { "Capture a sanitized excerpt of the assistant's final turn through the native Stop hook. Supported for Claude Code, Codex, OpenCode 2, and Pi on a native platform. The server must also set `capture_assistant = true`. A bare re-apply preserves an existing opt-in. Default off" }
 cli-help-root-install-hooks-absolute-paths-help = { "Write the absolute, shell-quoted exe and data dir into hook commands instead of the `\"$HOME/...\"` form. `AI_MEMORY_HOOK_ABSOLUTE_PATHS=1` opts out the same way" }
 cli-help-root-install-hooks-capture-mode-help = { "Persist the capture failure mode for this install (#446). Under `allowlist`, a repository with no `.ai-memory.toml` marker emits no lifecycle event at all, for every agent. Stored in the data dir, so a later bare `--apply` — including the auto-refresh inside `upgrade` — cannot regenerate it away. Omitting the flag leaves the stored mode untouched; `--capture-mode denylist` restores the default" }
 cli-help-root-install-hooks-no-capture-prompts-help = { "Do not install Claude Code's `UserPromptSubmit` capture hook. Prompt text is then excluded before it can enter the local spool or wire. A bare `--apply` re-run preserves an existing opt-out; use `--capture-prompts` to enable prompt capture again explicitly" }
@@ -525,15 +525,17 @@ cli-help-root-user-patch-name-help = { "New display name. Empty string clears it
 cli-help-root-user-patch-email-help = { "New email. Empty string clears it" }
 cli-help-root-user-patch-role-help = { "New role: `root` or `user`" }
 cli-help-root-user-patch-json-help = { "Emit the response as JSON instead of human-readable text" }
-cli-help-root-user-grant-about = { "Grant a user `read` or `write` on a project, or change the level they hold (#708). Grants decide access to `restricted` projects; an `open` project admits every user — see `ai-memory project access`" }
+cli-help-root-user-grant-about = { "Grant a user `read` or `write` on a project, or with `--all-projects` on every project of a workspace, or change the level they hold (#708). Grants decide access to `restricted` projects; an `open` project admits every user — see `ai-memory project access`" }
 cli-help-root-user-grant-user-help = { "The user, by username" }
 cli-help-root-user-grant-workspace-help = { "The workspace the project lives in" }
-cli-help-root-user-grant-project-help = { "The project, by name" }
+cli-help-root-user-grant-project-help = { "The project, by name. Required unless `--all-projects` is given" }
+cli-help-root-user-grant-all-projects-help = { "Grant every project of the workspace, present and future, instead of one project. Never implied: leaving `--project` out is an error" }
 cli-help-root-user-grant-level-help = { "`read` or `write`. Required: a level left unsaid is not guessed at" }
-cli-help-root-user-revoke-about = { "Take away whatever a user holds on a project" }
+cli-help-root-user-revoke-about = { "Take away whatever a user holds on a project, or with `--all-projects` their grant on the whole workspace" }
 cli-help-root-user-revoke-user-help = { "The user, by username" }
 cli-help-root-user-revoke-workspace-help = { "The workspace the project lives in" }
-cli-help-root-user-revoke-project-help = { "The project, by name" }
+cli-help-root-user-revoke-project-help = { "The project, by name. Required unless `--all-projects` is given" }
+cli-help-root-user-revoke-all-projects-help = { "Revoke the grant on the whole workspace instead of one project's. Project grants the user holds inside the workspace stay in force" }
 cli-help-root-user-grants-about = { "List grants: one user's with `--user`, else every grant on the server" }
 cli-help-root-user-grants-user-help = { "Only this user's grants. Omit for every grant on the server" }
 cli-help-root-user-grants-json-help = { "Emit the response as JSON instead of a table" }

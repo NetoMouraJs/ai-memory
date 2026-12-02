@@ -58,7 +58,7 @@ Padrões recomendados:
 | `copilot` | `gpt-5.5` | Backend do GitHub Copilot Chat via `ai-memory auth login copilot` ou `COPILOT_GITHUB_TOKEN`; requer uma assinatura do Copilot. |
 | `gemini` | `gemini-3.5-flash` | Opção hospedada pelo Google com um nível gratuito generoso. |
 | `opencode` | `mimo-v2.6-flash` | OpenCode Go ou Zen via `OPENCODE_API_KEY`. Go é o endpoint padrão; `AI_MEMORY_LLM_BASE_URL` seleciona o Zen. Defina `AI_MEMORY_LLM_MODEL` para um id fornecido pelo endpoint escolhido. |
-| `openai-compat` | sem padrão | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Ollama, vLLM, LM Studio e outros endpoints compatíveis. |
+| `openai-compat` | sem padrão | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Ollama, vLLM, LM Studio e outros endpoints compatíveis. |
 | `openai-compat` + `AI_MEMORY_LLM_BASE_URL=https://openrouter.ai/api/v1` | sem padrão (recomendado: `anthropic/claude-haiku-4.5`) | Acesso hospedado a um amplo catálogo de modelos por meio de uma única chave. Veja [OpenRouter](#openrouter) abaixo e a comparação empírica em [`llm-provider-comparison.md`](llm-provider-comparison.md). |
 
 `openai-oauth` armazena um token de atualização (refresh token) em `<data_dir>/auth.json` e comunica-se com
@@ -311,6 +311,24 @@ não redireciona os embeddings; defina `AI_MEMORY_EMBEDDING_BASE_URL` também.
 > `llm_fallbacks` também envia os cabeçalhos ao próprio endpoint, portanto ative-a
 > apenas quando todo endpoint `openai-compat` que você configurar puder ver os nomes do seu
 > espaço de trabalho, projeto e usuário.
+
+### Gateways com token rotativo
+
+O `LLM_API_KEY` é lido uma única vez na inicialização, então um gateway cujo
+bearer token é reescrito num arquivo (por uma CLI de login ou um agente de
+segredos) exige reiniciar o servidor a cada rotação. Aponte `llm_api_key_file`
+(`AI_MEMORY_LLM_API_KEY_FILE`) para o arquivo:
+
+```toml
+llm_provider = "openai-compat"
+llm_base_url = "https://gateway.example.com/v1"
+llm_model = "your-model"
+llm_api_key_file = "/path/to/api-key"
+```
+
+A chave fica em cache após a primeira leitura. Num `401` o arquivo é lido de
+novo, e a requisição é repetida uma vez só se a chave mudou; um arquivo que
+ainda tem a chave recusada devolve o `401` sem segunda requisição.
 
 ### Contingência quando o crédito ou a cota se esgota
 
@@ -651,7 +669,7 @@ embeddings de sentenças rodam no próprio processo (Rust puro `all-MiniLM-L6-v2
 checksums fixos; consulte [`docs/local-embeddings.md`](local-embeddings.md).
 
 Consulte [`docs/install.md#llm-provider-tiers`](install.md#níveis-de-provedor-llm)
-para variáveis de ambiente e exemplos de Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra,
+para variáveis de ambiente e exemplos de Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR/Morse,
 e
 [`docs/llm-provider-comparison.md`](llm-provider-comparison.md)
 para a comparação empírica de modelos.

@@ -34,11 +34,11 @@ use crate::server_profiles::{self, ProfileName, Route as HookRoute};
 use sha2::{Digest as _, Sha256};
 
 use super::hook_capture::{
-    HookScope, anchored_capture_policy, build_client, canonical_context, capture_policy,
-    extract_cwd, get_handoff, hook_scope, inbox_notice_query_suffix, marker_query_suffix,
-    marker_query_suffix_for_subagent_brief, marker_query_suffix_without_briefing,
-    marker_requests_briefing, marker_requests_inbox_notice, marker_requests_subagent_briefing,
-    resolve_cwd_with_fallbacks, url_encode,
+    HookScope, anchored_capture_policy, build_client, canonical_context,
+    canonical_context_for_agent, capture_policy, extract_cwd, get_handoff, hook_scope,
+    inbox_notice_query_suffix, marker_query_suffix, marker_query_suffix_for_subagent_brief,
+    marker_query_suffix_without_briefing, marker_requests_briefing, marker_requests_inbox_notice,
+    marker_requests_subagent_briefing, resolve_cwd_with_fallbacks, url_encode,
 };
 use super::hook_drain_process;
 use super::hook_spool;
@@ -443,23 +443,54 @@ fn session_id_state_path(data_dir: &Path, agent: AgentKind) -> PathBuf {
         .join(format!("{}-session-id", agent.as_str()))
 }
 
-fn stored_session_id(data_dir: &Path, agent: AgentKind) -> Option<String> {
-    let path = session_id_state_path(data_dir, agent);
+fn read_session_id(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+fn stored_session_id(data_dir: &Path, agent: AgentKind) -> Option<String> {
+    let path = session_id_state_path(data_dir, agent);
+    let id = read_session_id(&path)?;
+    let retired = read_session_id(&path.with_extension("retired"));
+    (retired.as_deref() != Some(id.as_str())).then_some(id)
+}
+
 fn store_session_id(data_dir: &Path, agent: AgentKind, session_id: &str) {
     let path = session_id_state_path(data_dir, agent);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(path, session_id);
+    let _ = ai_memory_wiki::write_atomic(&path, format!("{session_id}\n").as_bytes());
 }
 
 pub(crate) fn clear_session_id(data_dir: &Path, agent: AgentKind) {
     let _ = fs::remove_file(session_id_state_path(data_dir, agent));
+}
+
+pub(crate) fn clear_matching_session_id(data_dir: &Path, agent: AgentKind, session_id: &str) {
+    if !agent_needs_session_id_state(agent) {
+        return;
+    }
+    let path = session_id_state_path(data_dir, agent);
+    // Only finalizers take this lock. A hook can publish a new ID while a
+    // finalizer is recording an acknowledged end for the previous one.
+    // Ordering finalizers prevents an older end from replacing a newer
+    // retirement record.
+    let Ok(lock) = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("retire.lock"))
+    else {
+        return;
+    };
+    if fs2::FileExt::lock_exclusive(&lock).is_ok()
+        && stored_session_id(data_dir, agent).as_deref() == Some(session_id)
+    {
+        // Record the ID instead of unlinking the slot, which may now hold a
+        // different session. Keeping one retired ID bounds the on-disk state.
+        let _ =
+            ai_memory_wiki::write_atomic(&path.with_extension("retired"), session_id.as_bytes());
+    }
 }
 
 /// `<data_dir>/briefed/<key>` — records that the compiled project brief
@@ -699,7 +730,7 @@ fn resolve_hook_cwd_with(
     current_dir: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<String> {
     let agent_kind = AgentKind::from_wire(agent);
-    let (canonical_cwd, _) = canonical_context(raw);
+    let (canonical_cwd, _) = canonical_context_for_agent(agent_kind, raw);
     if canonical_cwd.is_some() {
         canonical_cwd
     } else if agent_kind == AgentKind::Devin {
@@ -1192,6 +1223,58 @@ fn antigravity_prompt_ingest_key(
     format!("agy_{}", &digest[..60])
 }
 
+/// Stable identity for a native tool callback, before capture policy can
+/// replace its envelope. The receiver scopes the key by project and checks
+/// the canonical session's owner and agent before applying deduplication.
+fn native_tool_ingest_key(
+    agent: AgentKind,
+    event: HookEvent,
+    raw: &serde_json::Value,
+) -> Option<String> {
+    let source_event = raw.get("hook_event_name")?.as_str()?;
+    match (agent, event, source_event) {
+        (AgentKind::Codex | AgentKind::ClaudeCode, HookEvent::PreToolUse, "PreToolUse")
+        | (AgentKind::Codex | AgentKind::ClaudeCode, HookEvent::PostToolUse, "PostToolUse")
+        | (AgentKind::ClaudeCode, HookEvent::PostToolUse, "PostToolUseFailure") => {}
+        _ => return None,
+    }
+    let identity = |key| {
+        raw.get(key)?
+            .as_str()
+            .filter(|id| ai_memory_hooks::capture_policy::valid_call_id(id))
+    };
+    let call_id = identity("tool_use_id")?;
+    let session = raw.get("session_id")?.as_str()?;
+    if session.trim().is_empty() {
+        return None;
+    }
+    let session = SessionId::from_native(session);
+    let turn_id = if agent == AgentKind::Codex {
+        identity("turn_id")?
+    } else {
+        ""
+    };
+    let agent_id = match raw.get("agent_id") {
+        None | Some(serde_json::Value::Null) => "",
+        Some(_) => identity("agent_id")?,
+    };
+
+    let mut hasher = Sha256::new();
+    for part in [
+        b"native-tool-callback-v1".as_slice(),
+        agent.as_str().as_bytes(),
+        session.as_bytes(),
+        source_event.as_bytes(),
+        turn_id.as_bytes(),
+        agent_id.as_bytes(),
+        call_id.as_bytes(),
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
 /// Recovered Antigravity prompts ready to spool, and the cursor to store
 /// once they are.
 struct AntigravityPromptEvents {
@@ -1216,10 +1299,13 @@ fn run_before_deadline<T: Send + 'static>(
 }
 
 /// The `user-prompt` events for the prompts Antigravity wrote to this
-/// conversation's transcript since the last read. Antigravity puts no
-/// prompt in any hook payload; `transcriptPath` names the transcript and is
-/// read only inside the conversation's own `brain/<conversationId>/`
-/// directory under `home` ([`ai_memory_hooks::antigravity_transcript_path`]).
+/// conversation's transcript since the last read. Even when newer Antigravity
+/// hook payloads include `lastUserInput`, live capture deliberately reads
+/// prompts exclusively from `transcriptPath` (`USER_INPUT` steps keyed by
+/// `step_index`, preserving `operator_authored` `[profile]` provenance and
+/// per-step deduplication; #2164, #2523), validated inside the conversation's
+/// own `brain/<conversationId>/` directory under `home`
+/// ([`ai_memory_hooks::antigravity_transcript_path`]).
 /// Each body keeps the event's conversation and workspace fields so the
 /// server scopes it like the event itself, and is capped and scrubbed like
 /// any client-side prompt; the server sanitizes it again on ingest.
@@ -1343,6 +1429,8 @@ fn write_success_response<W: std::io::Write>(
         Ok(())
     } else if agent == AgentKind::AntigravityCli && event == HookEvent::PreToolUse {
         writeln!(stdout, r#"{{"decision": "allow"}}"#)
+    } else if agent == AgentKind::AntigravityCli && event == HookEvent::Stop {
+        writeln!(stdout, r#"{{"decision":""}}"#)
     } else {
         writeln!(stdout, "{{}}")
     }
@@ -2130,6 +2218,7 @@ where
     }
     // Read before a metadata-only rewrite drops the payload's own fields.
     let subagent_payload = payload_is_subagent(&json);
+    let native_tool_key = native_tool_ingest_key(agent_kind, hook_event, &json);
     if let Some(decision) = decision {
         match decision.protocol().disposition() {
             CaptureDisposition::Drop => {
@@ -2377,7 +2466,8 @@ where
             spool_prompts(prompts);
         }
         if !antigravity_turn_only {
-            let ingest_key = uuid::Uuid::new_v4().simple().to_string();
+            let ingest_key =
+                native_tool_key.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
             let event_url = format!(
                 "{base}/hook?event={}&agent={}{}{}&ingest_key={ingest_key}",
                 args.event, args.agent, hook_qs, capture_qs
@@ -5089,6 +5179,47 @@ mod tests {
     }
 
     #[test]
+    fn late_session_retirement_keeps_the_new_fallback_id() {
+        for agent in [AgentKind::Devin, AgentKind::Zcode] {
+            let temp = tempfile::tempdir().unwrap();
+            let data_dir = temp.path();
+            let payload = serde_json::json!({});
+            let previous =
+                session_id_query_suffix(data_dir, agent.as_str(), "session-start", &payload, None);
+            let current =
+                session_id_query_suffix(data_dir, agent.as_str(), "session-start", &payload, None);
+            let previous_id = previous.strip_prefix("&session_id=").unwrap();
+            let current_id = current.strip_prefix("&session_id=").unwrap();
+            assert_ne!(previous_id, current_id);
+
+            // The old finalizer matched its own ID before SessionStart
+            // published the replacement, then recorded the end afterward.
+            let slot = session_id_state_path(data_dir, agent);
+            assert_eq!(
+                fs::read_to_string(&slot).unwrap(),
+                format!("{current_id}\n")
+            );
+            let retired = slot.with_extension("retired");
+            fs::write(&retired, format!("  {previous_id}\r\n")).unwrap();
+            assert_eq!(
+                session_id_query_suffix(data_dir, agent.as_str(), "post-tool-use", &payload, None),
+                current
+            );
+
+            clear_matching_session_id(data_dir, agent, current_id);
+            clear_matching_session_id(data_dir, agent, previous_id);
+            assert_eq!(fs::read_to_string(&retired).unwrap(), current_id);
+            assert!(stored_session_id(data_dir, agent).is_none());
+            fs::write(&retired, format!(" {current_id} \r\n")).unwrap();
+            assert!(stored_session_id(data_dir, agent).is_none());
+            assert_ne!(
+                session_id_query_suffix(data_dir, agent.as_str(), "post-tool-use", &payload, None),
+                current
+            );
+        }
+    }
+
+    #[test]
     fn zcode_query_session_id_does_not_override_native_payload_id() {
         let tmp = tempfile::tempdir().unwrap();
         let with_session = serde_json::json!({
@@ -6240,6 +6371,70 @@ mod tests {
             assert!(
                 entries[0].body.contains("SENTINEL_MUST_NOT_BE_SPOOLED"),
                 "{name}"
+            );
+        }
+    }
+
+    /// Adversarial: a Claude Code shell call made from checkout B whose
+    /// command line names no path, but which changed a file checkout A
+    /// ignores (`tool_response.bashEditDiff`), answers to A's `ignore_paths`
+    /// like a file tool's target. Controls: the same call changing A's public
+    /// file is captured whole, and so is one whose list does not fit Claude
+    /// Code's documented shape, since B ignores nothing.
+    #[tokio::test]
+    async fn another_checkouts_exclusions_hold_for_a_file_a_claude_code_call_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            a.join(".ai-memory.toml"),
+            "project = \"a\"\n[capture]\nignore_paths = [\"secrets.env\"]\n",
+        )
+        .unwrap();
+        std::fs::write(b.join(".ai-memory.toml"), "project = \"b\"\n").unwrap();
+        let event = |changed: serde_json::Value| {
+            serde_json::json!({
+                "session_id": "edited",
+                "cwd": b,
+                "tool_name": "Bash",
+                "tool_input": {"command": "make gen"},
+                "tool_response": {
+                    "stdout": "SENTINEL_MUST_NOT_BE_SPOOLED",
+                    "stderr": "",
+                    "interrupted": false,
+                    "bashEditDiff": {"changedFiles": [changed], "files": [], "moreFiles": 0},
+                },
+            })
+        };
+        let secret = event(serde_json::json!(a.join("secrets.env")));
+        assert!(
+            spool_one(
+                &tmp.path().join("data-secret"),
+                "claude-code",
+                None,
+                &secret
+            )
+            .await
+            .is_empty(),
+            "A's exclusion must drop the event"
+        );
+        for (name, changed) in [
+            ("public", serde_json::json!(a.join("public.md"))),
+            (
+                "unreadable",
+                serde_json::json!({"path": a.join("secrets.env")}),
+            ),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{name}"));
+            let entries = spool_one(&data_dir, "claude-code", None, &event(changed)).await;
+            assert_eq!(entries.len(), 1, "{name}");
+            assert!(
+                entries[0].body.contains("SENTINEL_MUST_NOT_BE_SPOOLED"),
+                "{name}: {}",
+                entries[0].body
             );
         }
     }
@@ -7446,6 +7641,108 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn repeated_native_tool_callbacks_spool_the_same_ingest_key() {
+        for agent in ["codex", "claude-code"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join("data");
+            let raw = serde_json::json!({
+                "session_id": "a56fec84-ca7c-40c3-9295-100f919fea15",
+                "cwd": tmp.path(),
+                "turn_id": "turn-1",
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "pwd"},
+                "tool_use_id": "call-1",
+            });
+            for _ in 0..2 {
+                let mut args = devin_hook_args("post-tool-use");
+                args.agent = agent.into();
+                run_with_payload(
+                    Some(data_dir.clone()),
+                    args,
+                    raw.to_string(),
+                    &mut Vec::new(),
+                    |_, _| panic!("tool callbacks below the threshold must only spool"),
+                )
+                .await
+                .unwrap();
+            }
+            let entries = read_spooled_entries(&hook_spool::spool_dir(&data_dir));
+            assert_eq!(entries.len(), 2);
+            let key = |index: usize| query_param(&entries[index].url, "ingest_key").unwrap();
+            assert_eq!(key(0), key(1), "replayed {agent} callback");
+        }
+    }
+
+    #[test]
+    fn native_tool_ingest_keys_keep_distinct_callback_coordinates() {
+        let callback = serde_json::json!({
+            "session_id": "a56fec84-ca7c-40c3-9295-100f919fea15",
+            "hook_event_name": "PostToolUse",
+            "turn_id": "turn-1",
+            "tool_use_id": "call-1",
+        });
+        let codex_post =
+            native_tool_ingest_key(AgentKind::Codex, HookEvent::PostToolUse, &callback).unwrap();
+        assert_eq!(codex_post.len(), 64);
+        assert!(codex_post.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        for (field, value) in [
+            ("tool_use_id", "call-2"),
+            ("turn_id", "turn-2"),
+            ("session_id", "131e9784-ea4d-4217-becb-677742eefc75"),
+            ("agent_id", "agent-1"),
+        ] {
+            let mut other = callback.clone();
+            other[field] = serde_json::json!(value);
+            assert_ne!(
+                native_tool_ingest_key(AgentKind::Codex, HookEvent::PostToolUse, &other).unwrap(),
+                codex_post,
+                "changed {field}",
+            );
+        }
+        let claude_post =
+            native_tool_ingest_key(AgentKind::ClaudeCode, HookEvent::PostToolUse, &callback)
+                .unwrap();
+        assert_ne!(claude_post, codex_post);
+        let mut failure = callback.clone();
+        failure["hook_event_name"] = serde_json::json!("PostToolUseFailure");
+        let claude_failure =
+            native_tool_ingest_key(AgentKind::ClaudeCode, HookEvent::PostToolUse, &failure)
+                .unwrap();
+        assert_ne!(claude_failure, claude_post);
+
+        let mut pre = callback;
+        pre["hook_event_name"] = serde_json::json!("PreToolUse");
+        let codex_pre =
+            native_tool_ingest_key(AgentKind::Codex, HookEvent::PreToolUse, &pre).unwrap();
+        assert_ne!(codex_pre, codex_post);
+    }
+
+    #[test]
+    fn native_tool_ingest_key_requires_the_native_callback_identity() {
+        let complete = serde_json::json!({
+            "session_id": "a56fec84-ca7c-40c3-9295-100f919fea15",
+            "hook_event_name": "PostToolUse",
+            "turn_id": "turn-1",
+            "tool_use_id": "call-1",
+        });
+        for name in ["session_id", "hook_event_name", "turn_id", "tool_use_id"] {
+            let mut partial = complete.clone();
+            partial.as_object_mut().unwrap().remove(name);
+            assert!(
+                native_tool_ingest_key(AgentKind::Codex, HookEvent::PostToolUse, &partial)
+                    .is_none(),
+                "absent {name}",
+            );
+        }
+        assert!(
+            native_tool_ingest_key(AgentKind::ClaudeDesktop, HookEvent::PostToolUse, &complete)
+                .is_none()
+        );
+        assert!(native_tool_ingest_key(AgentKind::Codex, HookEvent::Stop, &complete).is_none());
     }
 
     #[tokio::test]
@@ -9037,6 +9334,69 @@ mod tests {
         .unwrap();
         assert_eq!(hook_spool::spool_len(&hook_spool::spool_dir(&data_dir)), 0);
         assert!(!antigravity_transcript_prompts_captured(&data_dir, "agy-a"));
+    }
+
+    #[tokio::test]
+    async fn antigravity_stop_emits_decision_field_on_capture_and_early_return() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data_dir, home, workspace) = (
+            tmp.path().join("data"),
+            tmp.path().join("home"),
+            tmp.path().join("repo"),
+        );
+        std::fs::create_dir_all(&workspace).unwrap();
+        let transcript = agy_transcript(&home, "agy-stop");
+        append_user_input(&transcript, 0, "check stop output");
+
+        // Early-return path: allowlist drops an unmarked repository.
+        let mut dropped_args = antigravity_hook_args("stop", &dead_server_url());
+        dropped_args.capture_mode = Some(crate::cli::CaptureModeArg::Allowlist);
+        let mut dropped_stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            dropped_args,
+            agy_event_payload(
+                "agy-stop",
+                &workspace,
+                &transcript,
+                serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+            ),
+            &mut dropped_stdout,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(dropped_stdout).unwrap().trim(),
+            r#"{"decision":""}"#
+        );
+
+        // Normal capture path.
+        let mut captured_args = antigravity_hook_args("stop", &dead_server_url());
+        captured_args.capture_mode = Some(crate::cli::CaptureModeArg::Denylist);
+        let mut captured_stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir),
+            captured_args,
+            agy_event_payload(
+                "agy-stop",
+                &workspace,
+                &transcript,
+                serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+            ),
+            &mut captured_stdout,
+            |_, _| Ok(()),
+            Some(home),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(captured_stdout).unwrap().trim(),
+            r#"{"decision":""}"#
+        );
     }
 
     #[test]

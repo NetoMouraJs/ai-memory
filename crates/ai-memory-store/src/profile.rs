@@ -426,7 +426,7 @@ pub(crate) fn profile_prompts_since(
     // stored origin, the worker roles included, is a launcher's declaration of
     // automation, so any non-NULL origin is skipped.
     let origin_filter = if skip_automation {
-        "AND s.origin IS NULL "
+        " AND s.origin IS NULL"
     } else {
         ""
     };
@@ -434,17 +434,22 @@ pub(crate) fn profile_prompts_since(
     // boundaries, so the harvest mark advances past rows it never read. The
     // cutoff CTE finds the timestamp of the limit-th row and keeps every row up
     // to and including that group, tie-broken by id, so a mark at that
-    // timestamp skips none of it.
+    // timestamp skips none of it. Sharing `filter` keeps the cutoff window and
+    // the returned rows bound to the same origin predicate: a window made of
+    // automation prompts alone would otherwise return nothing, leave the mark
+    // where it was, and repeat on every later pass.
+    let filter = format!(
+        "FROM observations o LEFT JOIN sessions s ON s.id = o.session_id \
+         WHERE o.workspace_id = ?1 AND o.project_id = ?2 AND o.kind = ?3 \
+           AND o.created_at > ?4{origin_filter}",
+    );
     let sql = format!(
         "WITH cutoff(at) AS ( \
-           SELECT created_at FROM observations \
-           WHERE workspace_id = ?1 AND project_id = ?2 AND kind = ?3 AND created_at > ?4 \
-           ORDER BY created_at ASC LIMIT 1 OFFSET ?5 - 1) \
+           SELECT o.created_at {filter} \
+           ORDER BY o.created_at ASC LIMIT 1 OFFSET ?5 - 1) \
          SELECT o.session_id, o.created_at, o.body, s.actor_user \
-         FROM observations o LEFT JOIN sessions s ON s.id = o.session_id \
-         WHERE o.workspace_id = ?1 AND o.project_id = ?2 AND o.kind = ?3 \
-           AND o.created_at > ?4 \
-           AND NOT EXISTS (SELECT 1 FROM cutoff WHERE o.created_at > cutoff.at) {origin_filter}\
+         {filter} \
+           AND NOT EXISTS (SELECT 1 FROM cutoff WHERE o.created_at > cutoff.at) \
          ORDER BY o.created_at ASC, o.id ASC"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
