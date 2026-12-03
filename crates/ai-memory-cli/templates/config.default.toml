@@ -237,6 +237,14 @@ log_level = "info"
 # `AI_MEMORY_BACKFILL_ON_START=false`.
 # backfill_on_start = true
 
+# Fork (`custom/skills-profile`): the set of Agent Skill variants that
+# `install-skills` and `setup` write. Unset installs the upstream skills.
+# "ownercode" installs the OwnerCode variants (six for Claude Code, two for
+# Codex/AGENTS roots), backs up each copy it replaces under
+# `<data_dir>/skill-backups/`, and refuses to replace another profile's copy
+# without --force. Env equivalent: `AI_MEMORY_SKILLS_PROFILE=ownercode`.
+# skills_profile = "ownercode"
+
 # The first `ai-memory run <harness>` launch per harness, binary version and
 # config home installs that harness's lifecycle hooks and MCP server when they
 # are missing. On by default. Turn it off here, with

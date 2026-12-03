@@ -28,6 +28,7 @@ pub mod profile;
 pub mod repository_identity;
 pub use repository_identity::{MARKER_FILENAME, MARKER_FILENAMES};
 pub mod routing_skills;
+pub mod routing_skills_ownercode;
 pub mod scaffolding;
 pub use scaffolding::{
     is_codex_memory_agent_cwd, looks_like_codex_generated_prompt, looks_like_codex_instructions,

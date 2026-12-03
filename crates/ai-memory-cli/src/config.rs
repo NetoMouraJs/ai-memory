@@ -548,6 +548,11 @@ pub struct Config {
     /// off with `AI_MEMORY_BACKFILL_ON_START=false` or `backfill_on_start =
     /// false`; `ai-memory backfill` remains available to run it by hand.
     pub backfill_on_start: bool,
+    /// Fork (`custom/skills-profile`): which set of skill variants
+    /// `install-skills` and `setup` write. Unset installs the upstream skills;
+    /// `"ownercode"` installs the OwnerCode variants. Env equivalent:
+    /// `AI_MEMORY_SKILLS_PROFILE`.
+    pub skills_profile: Option<ai_memory_core::routing_skills_ownercode::SkillsProfile>,
     /// On by default. The first time `ai-memory run <harness>` launches a
     /// harness (per harness, binary version and config home), it auto-installs
     /// that harness's ai-memory lifecycle hooks and MCP server if they are not
@@ -1625,6 +1630,7 @@ impl Default for Config {
             capture_assistant: false,
             assistant_excerpt_max_bytes: ai_memory_hooks::ASSISTANT_EXCERPT_MAX_BYTES,
             backfill_on_start: true,
+            skills_profile: None,
             run_autowire: true,
             run: RunSettings::default(),
             claude_true_yolo: false,
@@ -4773,6 +4779,21 @@ mod tests {
     fn the_retired_claude_true_yolo_key_still_loads() {
         let cfg = load_with_toml("claude_true_yolo = true\n").expect("the retired key must load");
         assert!(cfg.claude_true_yolo);
+    }
+
+    /// Fork (`custom/skills-profile`): unset by default, "ownercode" selects
+    /// the variants, and an unknown profile name fails the load.
+    #[test]
+    fn skills_profile_is_unset_by_default_and_parses_ownercode() {
+        use ai_memory_core::routing_skills_ownercode::SkillsProfile;
+        assert_eq!(load_with_toml("").unwrap().skills_profile, None);
+        assert_eq!(
+            load_with_toml("skills_profile = \"ownercode\"\n")
+                .unwrap()
+                .skills_profile,
+            Some(SkillsProfile::Ownercode)
+        );
+        assert!(load_with_toml("skills_profile = \"other\"\n").is_err());
     }
 
     /// The profile's LLM output budget is operator-settable: providers that
