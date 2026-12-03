@@ -2,6 +2,7 @@
 # part of the CLI and MCP payload contract.
 crates/ai-memory-core/src/routing_skills/*/SKILL.md text eol=lf
 crates/ai-memory-core/src/routing_skills/*.md text eol=lf
+crates/ai-memory-core/src/routing_skills_ownercode/*/*/*.md text eol=lf
 crates/ai-memory-consolidate/prompts/*.md text eol=lf
 
 # Fluent catalogs are embedded too, and CLI diagnostics match them against

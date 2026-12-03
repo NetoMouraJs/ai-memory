@@ -290,6 +290,9 @@ diag-refusing-to-overwrite-unmanaged-grok-rule-at = refusing to overwrite unmana
 diag-skill-root = # Skill root: { $value0 }{ "\u000A" }
 diag-would-write = # Would write: { $value0 }{ "\u000A" }
 diag-would-write-grok-first-turn-handoff-rule = # Would write Grok first-turn handoff rule: { $value0 }{ "\u000A" }
+diag-skills-profile-installs-only-with-agent = skills_profile = "{ $value0 }" installs only with --agent claude-code or --agent agents
+diag-refusing-to-replace-skill-of-another-profile = refusing to replace `{ $value0 }` at { $value1 }: it belongs to skills_profile = "{ $value2 }". Set that skills_profile in config.toml to update it, or rerun with --force to back it up and replace it.
+diag-skill-profile = # Skill profile: { $value0 }{ "\u000A" }
 diag-the-server-did-not-confirm-project-id = the server did not confirm project-ID selection; upgrade the server before launching
 diag-the-server-returned-a-different-managed-project = the server returned a different managed project scope; refusing to launch
 diag-checkout-server-changed-before-resume = this checkout now selects a different server; run `ai-memory run` there to link it before resuming

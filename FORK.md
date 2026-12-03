@@ -83,3 +83,33 @@ The idle-session auto-end tick (`[sessions] idle_end_after_hours`) scans once
 an hour instead of every 15 minutes (`IDLE_END_INTERVAL_SECS`). A session
 idle past the cutoff now ends up to an hour after it, not up to 15 minutes;
 the cutoff itself is still the config value.
+
+### `custom/skills-profile`
+
+A `skills_profile` config key (`AI_MEMORY_SKILLS_PROFILE`) picks the set of
+Agent Skill variants that `install-skills` and `setup` write. Unset keeps the
+upstream behaviour. `"ownercode"` installs the variants in
+`crates/ai-memory-core/src/routing_skills_ownercode/` (module
+`routing_skills_ownercode`): all six skills for a Claude Code root, and only
+`ai-memory-retrieval` and `ai-memory-durable-pages` for a Codex/AGENTS root
+(`--agent agents`, also with `--target-dir`). Other agents are refused.
+
+- The upstream `routing_skills/` files and `MANAGED_SKILLS` stay untouched.
+  `ai-memory-handoff` is the upstream file with a fork block appended; the
+  other variants are full files.
+- Every variant carries the upstream managed marker and
+  `<!-- ai-memory-skill-profile: ownercode -->`. Any install, with or without
+  a profile (including `install-instructions`), refuses to replace a copy
+  whose profile marker differs from the active profile, unless `--force`.
+- A profile install backs up each copy it replaces under
+  `<data_dir>/skill-backups/<root>/<skill>-<unix-ts>.md`, never next to the
+  live skill. An unmanaged same-name copy still blocks the install, as
+  upstream.
+- The repository is public: variant text names policies and skills, never
+  local paths or client files (a test enforces it).
+
+**On every upstream merge:** the test
+`upstream_sources_have_not_moved_since_the_variants_were_reviewed` pins a
+fingerprint of each upstream `SKILL.md`. When it fails, review the upstream
+diff of `crates/ai-memory-core/src/routing_skills/`, carry what applies into
+the variants, then update the pin.

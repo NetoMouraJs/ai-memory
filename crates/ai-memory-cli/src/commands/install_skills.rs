@@ -10,10 +10,13 @@ use ai_memory_core::routing_skills::{
     GROK_RULES_DIR, GROK_SKILL_DIR, HERMES_SKILL_DIR, MANAGED_MARKER, MANAGED_SKILLS, ManagedSkill,
     SKILLS_DIR, WORKBUDDY_SKILL_DIR,
 };
+use ai_memory_core::routing_skills_ownercode::{SkillFamily, SkillsProfile, profile_marker_in};
 use anyhow::{Context, Result, bail};
 
 use crate::cli::{InstallSkillsAgent, InstallSkillsArgs, InstallSkillsScope};
-use crate::commands::apply_shared::{ApplyOutcome, apply_atomic};
+use crate::commands::apply_shared::{
+    ApplyOutcome, PrivateBackup, apply_atomic, apply_atomic_with_backup, checkout_backup_stem,
+};
 use crate::commands::install_mcp;
 use crate::commands::path_util::{claude_config_dir, home_dir};
 use crate::config::Config;
@@ -50,6 +53,9 @@ pub(super) struct PreparedInstall {
 /// same-name skill would be overwritten without `--force`, or a skill
 /// file cannot be written.
 pub fn run(config: &Config, args: InstallSkillsArgs) -> Result<()> {
+    if let Some(profile) = config.skills_profile {
+        return run_profile(config, &args, profile);
+    }
     let roots = resolve_target_roots_from_env(&args, &config.runtime_env)?;
 
     if args.print {
@@ -71,6 +77,7 @@ pub(super) fn prepare_install(
     let plans = skill_file_plans(&roots);
     let grok_handoff_rule = grok_handoff_rule_path_for(args)?;
     validate_overwrite_safety(&plans, args.force)?;
+    validate_profile_guard(&plans, None, args.force)?;
     if let Some(path) = &grok_handoff_rule {
         validate_rule_overwrite(path, args.force)?;
     }
@@ -613,6 +620,195 @@ fn render_install_plan(
             ))
         );
         push_file(&mut out, GROK_HANDOFF_RULE_CONTENT);
+    }
+    out
+}
+
+// --- Fork: `custom/skills-profile` ------------------------------------------
+
+/// Below the data dir: where a profile install keeps the copies it replaces,
+/// one directory per skill root, so nothing lands next to the live skill.
+const SKILL_BACKUP_DIR: &str = "skill-backups";
+
+fn run_profile(config: &Config, args: &InstallSkillsArgs, profile: SkillsProfile) -> Result<()> {
+    let roots = resolve_target_roots_from_env(args, &config.runtime_env)?;
+    let plans = profile_skill_file_plans(profile, args, &roots)?;
+    if args.print {
+        print!(
+            "{}",
+            render_profile_install_plan(&config.i18n, profile, &plans)
+        );
+        return Ok(());
+    }
+    let backup_root = config.data_dir.join(SKILL_BACKUP_DIR);
+    for (path, outcome) in install_profile_plans(profile, &plans, &backup_root, args.force)? {
+        let detail = match outcome {
+            ApplyOutcome::Updated => {
+                format!("previous copy backed up in {}", backup_root.display())
+            }
+            other => outcome_detail(other).to_string(),
+        };
+        println!("✓ {} {} ({detail})", outcome.verb(), path.display());
+    }
+    let families = profile_families(profile, args, roots.len())?;
+    for (root, family) in roots.iter().zip(families) {
+        for name in unlisted_managed_skills(profile, family, &root.path) {
+            eprintln!(
+                "ai-memory: note: {} keeps a managed `{name}` that skills_profile = \"{}\" does not install; it was left untouched",
+                root.path.display(),
+                profile.name()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The skill family each resolved root receives. A profile ships variants for
+/// Claude Code and for Codex/AGENTS roots only; with `--target-dir` the
+/// `--agent` value still picks the family.
+fn profile_families(
+    profile: SkillsProfile,
+    args: &InstallSkillsArgs,
+    root_count: usize,
+) -> Result<Vec<SkillFamily>> {
+    let unsupported = || {
+        anyhow::anyhow!(
+            "skills_profile = \"{}\" installs only with --agent claude-code or --agent agents",
+            profile.name()
+        )
+    };
+    match args.agent {
+        InstallSkillsAgent::ClaudeCode => Ok(vec![SkillFamily::Claude; root_count]),
+        InstallSkillsAgent::Agents => Ok(vec![SkillFamily::Codex; root_count]),
+        InstallSkillsAgent::Both if args.target_dir.is_none() && root_count == 2 => {
+            Ok(vec![SkillFamily::Claude, SkillFamily::Codex])
+        }
+        _ => Err(unsupported()),
+    }
+}
+
+fn profile_skill_file_plans(
+    profile: SkillsProfile,
+    args: &InstallSkillsArgs,
+    roots: &[TargetRoot],
+) -> Result<Vec<(PathBuf, &'static ManagedSkill)>> {
+    let families = profile_families(profile, args, roots.len())?;
+    let mut plans = Vec::new();
+    for (root, family) in roots.iter().zip(families) {
+        for skill in profile.skills(family) {
+            plans.push((root.path.join(skill.relative_path), skill));
+        }
+    }
+    Ok(plans)
+}
+
+fn install_profile_plans(
+    profile: SkillsProfile,
+    plans: &[(PathBuf, &'static ManagedSkill)],
+    backup_root: &Path,
+    force: bool,
+) -> Result<Vec<(PathBuf, ApplyOutcome)>> {
+    validate_overwrite_safety(plans, force)?;
+    validate_profile_guard(plans, Some(profile), force)?;
+    let mut reports = Vec::with_capacity(plans.len());
+    for (path, skill) in plans {
+        let root = path
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."));
+        let backup = PrivateBackup {
+            dir: backup_root.join(checkout_backup_stem(root)),
+            stem: skill.name.to_string(),
+        };
+        let outcome =
+            apply_atomic_with_backup(path, Some(&backup), |_| Ok(skill.content.to_string()))?;
+        reports.push((path.clone(), outcome));
+    }
+    Ok(reports)
+}
+
+/// Refuse to replace a copy written by another skill profile, or by a profile
+/// at all when none is active, so a lost config cannot silently swap the
+/// variants back to the upstream text.
+fn validate_profile_guard(
+    plans: &[(PathBuf, &'static ManagedSkill)],
+    active: Option<SkillsProfile>,
+    force: bool,
+) -> Result<()> {
+    if force {
+        return Ok(());
+    }
+    for (path, skill) in plans {
+        if !path.exists() {
+            continue;
+        }
+        let existing =
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let Some(found) = profile_marker_in(&existing) else {
+            continue;
+        };
+        if active.map(SkillsProfile::name) != Some(found) {
+            bail!(
+                "refusing to replace `{}` at {}: it belongs to skills_profile = \"{}\". \
+                 Set that skills_profile in config.toml to update it, \
+                 or rerun with --force to back it up and replace it.",
+                skill.name,
+                path.display(),
+                found
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Upstream-managed skills present in `root` that the profile does not
+/// install there (for example the four the Codex set leaves out).
+fn unlisted_managed_skills(
+    profile: SkillsProfile,
+    family: SkillFamily,
+    root: &Path,
+) -> Vec<&'static str> {
+    let listed = profile.skills(family);
+    MANAGED_SKILLS
+        .iter()
+        .filter(|skill| !listed.iter().any(|ours| ours.name == skill.name))
+        .filter(|skill| {
+            fs::read_to_string(root.join(skill.relative_path))
+                .is_ok_and(|content| content.contains(MANAGED_MARKER))
+        })
+        .map(|skill| skill.name)
+        .collect()
+}
+
+fn render_profile_install_plan(
+    i18n: &ai_memory_core::i18n::Localizer,
+    profile: SkillsProfile,
+    plans: &[(PathBuf, &'static ManagedSkill)],
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}",
+        i18n.diagnostic(&format!(
+            "# Skill profile: {}\n",
+            super::show::terminal_text(profile.name())
+        ))
+    );
+    for (path, skill) in plans {
+        let _ = writeln!(
+            out,
+            "{}",
+            i18n.diagnostic(&format!(
+                "# Would write: {}\n",
+                super::show::terminal_text(&path.display().to_string())
+            ))
+        );
+        out.push_str(skill.content);
+        if !skill.content.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
     }
     out
 }
@@ -1342,5 +1538,260 @@ mod tests {
             !render_install_plan(&ai_memory_core::i18n::Localizer::default(), &roots, None)
                 .contains("first-turn handoff rule:")
         );
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use ai_memory_core::routing_skills::{MANAGED_MARKER, MANAGED_SKILLS};
+    use ai_memory_core::routing_skills_ownercode::{
+        OWNERCODE_CLAUDE_SKILLS, OWNERCODE_CODEX_SKILLS, SkillsProfile,
+    };
+
+    use super::*;
+
+    const PROFILE: SkillsProfile = SkillsProfile::Ownercode;
+
+    fn args(agent: InstallSkillsAgent, target_dir: Option<PathBuf>) -> InstallSkillsArgs {
+        InstallSkillsArgs {
+            scope: InstallSkillsScope::Global,
+            agent,
+            target_dir,
+            print: false,
+            force: false,
+        }
+    }
+
+    fn plans_for(root: &Path, agent: InstallSkillsAgent) -> Vec<(PathBuf, &'static ManagedSkill)> {
+        profile_skill_file_plans(
+            PROFILE,
+            &args(agent, Some(root.to_path_buf())),
+            &[TargetRoot::new(root.to_path_buf())],
+        )
+        .unwrap()
+    }
+
+    fn files_named(dir: &Path, needle: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(next) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&next) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.to_string_lossy().contains(needle) {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn claude_root_gets_the_six_variants_and_a_rerun_is_a_no_op() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("skills");
+        let backups = tmp.path().join("backups");
+        let plans = plans_for(&root, InstallSkillsAgent::ClaudeCode);
+
+        let first = install_profile_plans(PROFILE, &plans, &backups, false).unwrap();
+        assert_eq!(first.len(), OWNERCODE_CLAUDE_SKILLS.len());
+        assert!(first.iter().all(|(_, o)| *o == ApplyOutcome::Created));
+        for skill in OWNERCODE_CLAUDE_SKILLS {
+            assert_eq!(
+                fs::read_to_string(root.join(skill.relative_path)).unwrap(),
+                skill.content
+            );
+        }
+
+        let again = install_profile_plans(PROFILE, &plans, &backups, false).unwrap();
+        assert!(again.iter().all(|(_, o)| *o == ApplyOutcome::NoOp));
+        assert!(!backups.exists());
+    }
+
+    #[test]
+    fn codex_root_gets_only_the_two_read_only_variants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("codex-skills");
+        let plans = plans_for(&root, InstallSkillsAgent::Agents);
+        let names: Vec<_> = plans.iter().map(|(_, s)| s.name).collect();
+        let expected: Vec<_> = OWNERCODE_CODEX_SKILLS.iter().map(|s| s.name).collect();
+        assert_eq!(names, expected);
+        for (path, skill) in &plans {
+            assert!(path.starts_with(&root));
+            assert!(OWNERCODE_CODEX_SKILLS.contains(skill));
+        }
+    }
+
+    #[test]
+    fn both_without_target_dir_splits_claude_and_codex_roots() {
+        let roots = [
+            TargetRoot::new(PathBuf::from("/h/.claude/skills")),
+            TargetRoot::new(PathBuf::from("/h/.agents/skills")),
+        ];
+        let plans =
+            profile_skill_file_plans(PROFILE, &args(InstallSkillsAgent::Both, None), &roots)
+                .unwrap();
+        let claude = plans
+            .iter()
+            .filter(|(p, _)| p.starts_with("/h/.claude/skills"))
+            .count();
+        let codex: Vec<_> = plans
+            .iter()
+            .filter(|(p, _)| p.starts_with("/h/.agents/skills"))
+            .map(|(_, s)| *s)
+            .collect();
+        assert_eq!(claude, OWNERCODE_CLAUDE_SKILLS.len());
+        assert_eq!(codex.len(), OWNERCODE_CODEX_SKILLS.len());
+        assert!(codex.iter().all(|s| OWNERCODE_CODEX_SKILLS.contains(s)));
+    }
+
+    #[test]
+    fn unsupported_agents_and_ambiguous_target_dir_are_refused() {
+        let root = [TargetRoot::new(PathBuf::from("/x/skills"))];
+        for agent in [InstallSkillsAgent::Grok, InstallSkillsAgent::Devin] {
+            let err = profile_skill_file_plans(PROFILE, &args(agent, None), &root).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("--agent claude-code or --agent agents")
+            );
+        }
+        let both_with_dir = args(InstallSkillsAgent::Both, Some(PathBuf::from("/x/skills")));
+        assert!(profile_skill_file_plans(PROFILE, &both_with_dir, &root).is_err());
+    }
+
+    #[test]
+    fn replacing_an_upstream_copy_backs_it_up_away_from_the_skill_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("skills");
+        let backups = tmp.path().join("backups");
+        install_managed_skills(&[TargetRoot::new(root.clone())], false).unwrap();
+
+        let plans = plans_for(&root, InstallSkillsAgent::ClaudeCode);
+        let outcomes = install_profile_plans(PROFILE, &plans, &backups, false).unwrap();
+        assert!(outcomes.iter().all(|(_, o)| *o == ApplyOutcome::Updated));
+
+        let saved = files_named(&backups, "ai-memory-retrieval-");
+        assert_eq!(saved.len(), 1);
+        let upstream = MANAGED_SKILLS
+            .iter()
+            .find(|s| s.name == "ai-memory-retrieval")
+            .unwrap();
+        assert_eq!(fs::read_to_string(&saved[0]).unwrap(), upstream.content);
+        assert!(files_named(&root, ".bak-").is_empty());
+    }
+
+    #[test]
+    fn an_unmanaged_copy_still_blocks_the_profile_install_without_force() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("skills");
+        let hand_made = root.join("ai-memory-durable-pages/SKILL.md");
+        fs::create_dir_all(hand_made.parent().unwrap()).unwrap();
+        fs::write(
+            &hand_made,
+            "---\nname: ai-memory-durable-pages\n---\nours\n",
+        )
+        .unwrap();
+
+        let plans = plans_for(&root, InstallSkillsAgent::ClaudeCode);
+        let err = install_profile_plans(PROFILE, &plans, &tmp.path().join("b"), false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("refusing to overwrite unmanaged skill")
+        );
+        assert_eq!(
+            fs::read_to_string(&hand_made).unwrap(),
+            "---\nname: ai-memory-durable-pages\n---\nours\n"
+        );
+        assert!(!root.join("ai-memory-retrieval/SKILL.md").exists());
+    }
+
+    // Adversarial: once the profile variants are installed, an install with no
+    // profile (lost config, `setup`, `install-instructions`) must not swap them
+    // back to the upstream text; the active profile and --force still can.
+    #[test]
+    fn an_install_without_the_profile_refuses_to_replace_profile_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("skills");
+        let plans = plans_for(&root, InstallSkillsAgent::ClaudeCode);
+        install_profile_plans(PROFILE, &plans, &tmp.path().join("b"), false).unwrap();
+
+        let upstream_plans = skill_file_plans(&[TargetRoot::new(root.clone())]);
+        let err = validate_profile_guard(&upstream_plans, None, false).unwrap_err();
+        assert!(err.to_string().contains("skills_profile = \"ownercode\""));
+
+        assert!(validate_profile_guard(&upstream_plans, Some(PROFILE), false).is_ok());
+        assert!(validate_profile_guard(&upstream_plans, None, true).is_ok());
+
+        // A root with only upstream copies is never blocked by the guard.
+        let clean = tmp.path().join("clean");
+        install_managed_skills(&[TargetRoot::new(clean.clone())], false).unwrap();
+        let clean_plans = skill_file_plans(&[TargetRoot::new(clean)]);
+        assert!(validate_profile_guard(&clean_plans, None, false).is_ok());
+    }
+
+    // The shared path `install-instructions` uses carries the guard too.
+    #[test]
+    fn the_shared_prepare_path_refuses_profile_copies_without_the_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("skills");
+        let plans = plans_for(&root, InstallSkillsAgent::ClaudeCode);
+        install_profile_plans(PROFILE, &plans, &tmp.path().join("b"), false).unwrap();
+
+        let env = crate::config::RuntimeEnv::default();
+        let upstream = args(InstallSkillsAgent::ClaudeCode, Some(root.clone()));
+        let err = prepare_install(&upstream, &env).unwrap_err();
+        assert!(err.to_string().contains("belongs to skills_profile"));
+
+        let forced = InstallSkillsArgs {
+            force: true,
+            ..args(InstallSkillsAgent::ClaudeCode, Some(root))
+        };
+        assert!(prepare_install(&forced, &env).is_ok());
+    }
+
+    #[test]
+    fn a_codex_root_reports_managed_skills_the_profile_leaves_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("codex");
+        install_managed_skills(&[TargetRoot::new(root.clone())], false).unwrap();
+        let mut left = unlisted_managed_skills(PROFILE, SkillFamily::Codex, &root);
+        left.sort_unstable();
+        assert_eq!(
+            left,
+            [
+                "ai-memory-handoff",
+                "ai-memory-learning-maintenance",
+                "ai-memory-messaging",
+                "ai-memory-routing-install",
+            ]
+        );
+        assert!(unlisted_managed_skills(PROFILE, SkillFamily::Claude, &root).is_empty());
+        let marker_only = fs::read_to_string(root.join("ai-memory-handoff/SKILL.md")).unwrap();
+        assert!(marker_only.contains(MANAGED_MARKER));
+    }
+
+    #[test]
+    fn print_plan_lists_every_variant_without_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("skills");
+        let plans = plans_for(&root, InstallSkillsAgent::ClaudeCode);
+        let out = render_profile_install_plan(
+            &ai_memory_core::i18n::Localizer::default(),
+            PROFILE,
+            &plans,
+        );
+        assert!(out.contains("# Skill profile: ownercode"));
+        assert_eq!(
+            out.matches("# Would write:").count(),
+            OWNERCODE_CLAUDE_SKILLS.len()
+        );
+        assert!(!root.exists());
     }
 }
