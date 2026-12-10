@@ -958,7 +958,61 @@ pub(crate) fn run_with_preserved_hook_url(
     run_with_hook_connection(config, args, dialect, None, Some(url))
 }
 
+/// Fork (`custom/setup-profile`): under the install profile, refuse agents
+/// outside it, default a fresh install to `allowlist` capture, and keep
+/// Claude Code's `permissions.deny` after the hooks are written (see
+/// `ownercode_profile`). Without a profile this is the upstream installer.
 fn run_with_hook_connection(
+    config: &Config,
+    mut args: InstallHooksArgs,
+    dialect: Option<ai_memory_workstream::OpenCodeDialect>,
+    mcp_config_path: Option<&Path>,
+    preserved_hook_url: Option<&str>,
+) -> Result<()> {
+    let Some(profile) = config.skills_profile.filter(|_| args.apply) else {
+        return run_with_hook_connection_upstream(
+            config,
+            args,
+            dialect,
+            mcp_config_path,
+            preserved_hook_url,
+        );
+    };
+    super::ownercode_profile::ensure_agent(profile, args.agent)?;
+    if args.capture_mode.is_none()
+        && !config
+            .data_dir
+            .join(crate::commands::hook::CAPTURE_MODE_FILE)
+            .exists()
+    {
+        args.capture_mode = Some(CaptureModeArg::Allowlist);
+    }
+    let claude_settings = (args.agent == AgentChoice::ClaudeCode
+        && args.scope == HookInstallScope::Global)
+        .then(|| claude_settings_target(&args))
+        .transpose()?;
+    run_with_hook_connection_upstream(config, args, dialect, mcp_config_path, preserved_hook_url)?;
+    if let Some(path) = claude_settings {
+        let outcome = super::ownercode_profile::ensure_claude_deny(&path)?;
+        if outcome != ApplyOutcome::NoOp {
+            println!(
+                "{}",
+                crate::localization::diagnostic(
+                    &config.i18n,
+                    format!(
+                        "✓ {} {} (permissions.deny for skills_profile = \"{}\")",
+                        outcome.verb(),
+                        super::show::terminal_text(&path.display().to_string()),
+                        super::show::terminal_text(profile.name())
+                    )
+                )
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_with_hook_connection_upstream(
     config: &Config,
     mut args: InstallHooksArgs,
     dialect: Option<ai_memory_workstream::OpenCodeDialect>,
@@ -11876,7 +11930,7 @@ mod tests {
         );
     }
 
-    fn default_hook_args() -> InstallHooksArgs {
+    pub(super) fn default_hook_args() -> InstallHooksArgs {
         InstallHooksArgs {
             absolute_paths: false,
             profile: None,
@@ -21691,5 +21745,115 @@ mod identity_parity_tests {
             String::from_utf8_lossy(&output.stderr),
             "?identity=acme%2Fplatform&identity_src=explicit||"
         );
+    }
+}
+
+// --- Fork: `custom/setup-profile` -------------------------------------------
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use ai_memory_core::routing_skills_ownercode::SkillsProfile;
+    use tempfile::TempDir;
+
+    fn profile_config(data_dir: &Path) -> Config {
+        let mut config = Config::load(None, Some(data_dir.to_path_buf())).unwrap();
+        config.skills_profile = Some(SkillsProfile::Ownercode);
+        config
+    }
+
+    fn claude_args(settings: &Path) -> InstallHooksArgs {
+        InstallHooksArgs {
+            agent: AgentChoice::ClaudeCode,
+            apply: true,
+            server_url: Some("http://127.0.0.1:49374".to_string()),
+            config_file: Some(settings.to_path_buf()),
+            hooks_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../hooks")),
+            ..tests::default_hook_args()
+        }
+    }
+
+    #[test]
+    fn claude_hooks_keep_foreign_entries_and_gain_the_profile_deny() {
+        let data_dir = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let settings = home.path().join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"permissions":{"deny":["Bash(rm -rf*)"]},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook claude"}]}]}}"#,
+        )
+        .unwrap();
+        let config = profile_config(data_dir.path());
+
+        run(&config, claude_args(&settings)).unwrap();
+
+        let written = std::fs::read_to_string(&settings).unwrap();
+        assert!(written.contains("rtk hook claude"), "{written}");
+        assert!(written.contains("\"pre-tool-use\""), "{written}");
+        let root: serde_json::Value = serde_json::from_str(&written).unwrap();
+        let deny: Vec<&str> = root["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(deny[0], "Bash(rm -rf*)");
+        for entry in super::super::ownercode_profile::CLAUDE_DENY {
+            assert!(deny.contains(&entry), "{entry}");
+        }
+
+        // A fresh install under the profile captures in allowlist mode.
+        let mode = std::fs::read_to_string(
+            data_dir
+                .path()
+                .join(crate::commands::hook::CAPTURE_MODE_FILE),
+        )
+        .unwrap();
+        assert_eq!(mode.trim(), "allowlist");
+
+        // Re-running changes nothing.
+        run(&config, claude_args(&settings)).unwrap();
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), written);
+    }
+
+    #[test]
+    fn an_existing_capture_mode_is_kept() {
+        let data_dir = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let mode_file = data_dir
+            .path()
+            .join(crate::commands::hook::CAPTURE_MODE_FILE);
+        std::fs::write(&mode_file, "denylist\n").unwrap();
+
+        run(
+            &profile_config(data_dir.path()),
+            claude_args(&home.path().join("settings.json")),
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&mode_file).unwrap().trim(),
+            "denylist"
+        );
+    }
+
+    #[test]
+    fn profile_refuses_hooks_for_an_agent_outside_it() {
+        let data_dir = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let target = home.path().join("settings.json");
+        let args = InstallHooksArgs {
+            agent: AgentChoice::GeminiCli,
+            config_file: Some(target.clone()),
+            ..claude_args(&target)
+        };
+
+        let err = run(&profile_config(data_dir.path()), args).unwrap_err();
+
+        assert!(
+            err.to_string().contains("refusing to wire gemini-cli"),
+            "{err}"
+        );
+        assert!(!target.exists());
     }
 }

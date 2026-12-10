@@ -81,6 +81,7 @@ pub mod move_project;
 pub mod move_session;
 pub mod openclaw_plugin;
 pub mod opencode_dialect;
+pub(crate) mod ownercode_profile;
 pub mod path_util;
 pub mod pending_writes;
 pub(crate) mod plugin_origin;

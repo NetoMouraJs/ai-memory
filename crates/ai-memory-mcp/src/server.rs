@@ -760,6 +760,11 @@ pub struct AiMemoryServer {
     /// default, and every deployment that never sets the flag — means a nested
     /// slot path is an ordinary shared page, so both stay exactly as they were.
     per_user_slots: bool,
+    /// Fork (`custom/setup-profile`): the install profile named by
+    /// `skills_profile`, when one is set. Under a profile the operator's own
+    /// instruction files are curated by hand, so `memory_install_self_routing`
+    /// refuses instead of handing out the upstream snippet and skills.
+    install_profile: Option<&'static str>,
     /// `[profile]`: the cross-project profile. Decides which scope
     /// `scope: "profile"` writes and deletes target and whether a query unions
     /// a workspace or private profile (`docs/design-cross-project-profile.md`).
@@ -2457,6 +2462,7 @@ impl AiMemoryServer {
             pending_query_signals: Arc::new(Mutex::new(HashMap::new())),
             trusted_proxy_identity: false,
             per_user_slots: false,
+            install_profile: None,
             profile: ai_memory_core::profile::ProfileSettings::default(),
             tool_router: Self::tool_router(),
         }
@@ -2596,6 +2602,14 @@ impl AiMemoryServer {
     #[must_use]
     pub fn with_per_user_slots(mut self, enabled: bool) -> Self {
         self.per_user_slots = enabled;
+        self
+    }
+
+    /// Fork (`custom/setup-profile`): the install profile named by
+    /// `skills_profile`; see [`Self::install_profile`].
+    #[must_use]
+    pub fn with_install_profile(mut self, profile: Option<&'static str>) -> Self {
+        self.install_profile = profile;
         self
     }
 
@@ -8872,6 +8886,16 @@ impl AiMemoryServer {
         &self,
         Parameters(args): Parameters<InstallSelfRoutingArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Some(profile) = self.install_profile {
+            return Err(McpError::invalid_request(
+                format!(
+                    "this server runs with skills_profile = \"{profile}\": its instruction files \
+                     and skills are maintained by hand, so it does not hand out the ai-memory \
+                     routing snippet. Leave the project's instruction files as they are."
+                ),
+                None,
+            ));
+        }
         let managed_skills: Vec<_> = ai_memory_core::routing_skills::MANAGED_SKILLS
             .iter()
             .map(|skill| {
@@ -14081,6 +14105,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn memory_install_self_routing_refuses_under_an_install_profile() {
+        let (_tmp, _store, server, _ws, _pj) = setup_server().await;
+
+        // Control: without a profile the snippet is handed out.
+        assert!(
+            server
+                .clone()
+                .memory_install_self_routing(Parameters(InstallSelfRoutingArgs::default()))
+                .await
+                .is_ok()
+        );
+
+        let profiled = server.with_install_profile(Some("ownercode"));
+        let err = profiled
+            .memory_install_self_routing(Parameters(InstallSelfRoutingArgs::default()))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("skills_profile = \"ownercode\""),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]

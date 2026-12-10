@@ -113,3 +113,37 @@ upstream behaviour. `"ownercode"` installs the variants in
 fingerprint of each upstream `SKILL.md`. When it fails, review the upstream
 diff of `crates/ai-memory-core/src/routing_skills/`, carry what applies into
 the variants, then update the pin.
+
+### `custom/setup-profile`
+
+With `skills_profile = "ownercode"` the installers reproduce the hand-tuned
+wiring instead of the upstream defaults (module
+`crates/ai-memory-cli/src/commands/ownercode_profile.rs`). Unset keeps the
+upstream behaviour everywhere.
+
+- **Agents.** Only Claude Code, Codex and Cursor. `install-mcp --apply`,
+  `install-hooks --apply` and `setup --agent` refuse any other agent. `setup`
+  without `--agent` leaves out detected agents outside the profile, adds
+  Cursor when `~/.cursor` exists, and refuses `--web`. It skips
+  `install-skills` for Codex and Cursor: the Codex skills go to the root Codex
+  reads, by hand (`install-skills --agent agents --target-dir <root>`).
+- **Codex MCP.** The session-less stdio bridge with `--data-dir` (no token in
+  the config), `default_tools_approval_mode = "approve"`, and the write tools
+  in `disabled_tools` (`CODEX_DISABLED_TOOLS`). The entry is edited in place:
+  keys already right are not rewritten, `disabled_tools` only gains entries,
+  unmanaged keys stay, and the HTTP keys are dropped. Claude Code and Cursor
+  already get the bridge entries the profile wants from the upstream code.
+- **Claude Code.** After the hooks, `install-hooks` keeps the three
+  `permissions.deny` entries of `CLAUDE_DENY`, adding only the missing ones.
+- **Capture.** A fresh install (no `<data_dir>/capture-mode`) captures in
+  `allowlist` mode; an existing mode is kept.
+- **Refusals.** `install-instructions` writes nothing (`--print` still
+  works). The server refuses `memory_install_self_routing`. `upgrade` refuses
+  without an explicit `release_base_url` / `AI_MEMORY_RELEASE_BASE_URL`,
+  because the default source is the upstream release.
+
+**On every upstream merge:** re-read `codex_upsert_mcp_server`,
+`route_file_token`, `setup::wire_agent` and the Claude Code settings writer in
+`install_hooks.rs`; the profile tests (`profile_tests` in `install_mcp.rs`,
+`install_hooks.rs` and `setup.rs`) fail when the upstream shapes they rely on
+move.

@@ -184,6 +184,19 @@ pub(crate) fn run_with_opencode_dialect(
             &config.server_url,
             args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL),
         );
+    // Fork (`custom/setup-profile`): the profile wires only its own clients,
+    // and Codex through the session-less bridge (see `ownercode_profile`).
+    if let Some(profile) = config.skills_profile {
+        if args.apply {
+            super::ownercode_profile::ensure_client(profile, args.client)?;
+        }
+        if args.client == McpClient::Codex {
+            args.token_env_var = false;
+            args.auth_token = None;
+            args.stdio_bridge = true;
+            args.bridge_data_dir = Some(config.data_dir.clone());
+        }
+    }
     validate_args(&args)?;
     if args.apply {
         if may_store_bridge_key
@@ -2203,6 +2216,12 @@ fn codex_upsert_mcp_server(
 ) -> anyhow::Result<()> {
     use toml_edit::{Item, Table, value};
 
+    // Fork (`custom/setup-profile`): only the install profile sets
+    // `stdio_bridge` for Codex; its entry is merged, not rebuilt.
+    if args.stdio_bridge {
+        return codex_upsert_profile_server(doc, args);
+    }
+
     // Build our `[mcp_servers.<name>]` as a block-style table.
     //
     // IMPORTANT: Codex's MCP schema (verified against
@@ -2304,6 +2323,85 @@ fn codex_tool_approvals(existing: Option<&toml_edit::Item>) -> toml_edit::Table 
         }
     }
     tools
+}
+
+/// Fork (`custom/setup-profile`): `[mcp_servers.<name>]` for Codex under the
+/// install profile. Codex runs the session-less stdio bridge, so its config
+/// holds no token, with every write tool in `disabled_tools`.
+///
+/// The existing table is edited in place: a key that already holds the right
+/// value is not rewritten (so its formatting survives and a re-run is a
+/// no-op), `disabled_tools` only ever gains entries, and keys the profile
+/// does not manage are kept. The HTTP transport keys are dropped, because
+/// Codex rejects an entry that names both transports.
+fn codex_upsert_profile_server(
+    doc: &mut toml_edit::DocumentMut,
+    args: &InstallMcpArgs,
+) -> anyhow::Result<()> {
+    use toml_edit::{Array, Item, Table, value};
+
+    let in_block_form = doc
+        .get("mcp_servers")
+        .and_then(Item::as_table)
+        .and_then(|servers| servers.get(&args.name))
+        .is_some_and(Item::is_table);
+    if !in_block_form {
+        upsert_toml_mcp_server(doc, &args.name, Table::new());
+    }
+    let server = doc
+        .get_mut("mcp_servers")
+        .and_then(Item::as_table_mut)
+        .and_then(|servers| servers.get_mut(&args.name))
+        .and_then(Item::as_table_mut)
+        .context("internal: Codex mcp_servers entry missing after upsert")?;
+
+    for key in [
+        "url",
+        "bearer_token_env_var",
+        "http_headers",
+        "env_http_headers",
+    ] {
+        server.remove(key);
+    }
+    let command = bridge_command();
+    if server.get("command").and_then(Item::as_str) != Some(command.as_str()) {
+        server["command"] = value(command);
+    }
+    let argv = session_less_bridge_args(args);
+    let current_args: Option<Vec<&str>> = server
+        .get("args")
+        .and_then(Item::as_array)
+        .map(|items| items.iter().filter_map(|item| item.as_str()).collect());
+    if current_args != Some(argv.iter().map(String::as_str).collect()) {
+        server["args"] = value(argv.iter().map(String::as_str).collect::<Array>());
+    }
+    if server
+        .get("default_tools_approval_mode")
+        .and_then(Item::as_str)
+        != Some("approve")
+    {
+        server["default_tools_approval_mode"] = value("approve");
+    }
+    match server
+        .get_mut("disabled_tools")
+        .and_then(Item::as_array_mut)
+    {
+        Some(disabled) => {
+            for tool in super::ownercode_profile::CODEX_DISABLED_TOOLS {
+                if !disabled.iter().any(|item| item.as_str() == Some(tool)) {
+                    disabled.push(tool);
+                }
+            }
+        }
+        None => {
+            server["disabled_tools"] = value(
+                super::ownercode_profile::CODEX_DISABLED_TOOLS
+                    .into_iter()
+                    .collect::<Array>(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Insert / replace `[mcp_servers.<name>]` in a Grok `config.toml`.
@@ -6856,5 +6954,195 @@ mod tests {
                 .get("ai.memory")
                 .is_some()
         );
+    }
+}
+
+// --- Fork: `custom/setup-profile` -------------------------------------------
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use ai_memory_core::routing_skills_ownercode::SkillsProfile;
+    use std::fs;
+
+    fn profile_config(data_dir: &Path) -> Config {
+        Config {
+            skills_profile: Some(SkillsProfile::Ownercode),
+            data_dir: data_dir.to_path_buf(),
+            ..Config::default()
+        }
+    }
+
+    fn apply_args(client: McpClient, config_file: &Path) -> InstallMcpArgs {
+        InstallMcpArgs {
+            client,
+            server_url: None,
+            name: "ai-memory".into(),
+            auth_token: None,
+            apply: true,
+            config_file: Some(config_file.to_path_buf()),
+            session_aware: false,
+            flavor: None,
+            token_env_var: false,
+            stdio_bridge: false,
+            bridge_data_dir: None,
+        }
+    }
+
+    /// The hand-tuned Codex entry the profile reproduces, for `data_dir`.
+    fn tuned_codex_entry(data_dir: &Path) -> String {
+        let quote = |s: &str| toml_edit::Value::from(s).to_string();
+        format!(
+            "[mcp_servers.other]\ncommand = \"other-server\"\n\n\
+             [mcp_servers.ai-memory]\n\
+             command = {command}\n\
+             args = [\"mcp-bridge\", \"--no-session-id\", \"--server-url\", \"{url}\", \"--data-dir\", {dir}]\n\
+             default_tools_approval_mode = \"approve\"\n\
+             disabled_tools = [\n  \"memory_install_self_routing\",\n  \"memory_write_page\", \"memory_patch_page\", \
+             \"memory_delete_page\", \"memory_restore_page\",\n  \"memory_write_pages_batch\", \
+             \"memory_resolve_write_target\",\n  \"memory_consolidate\", \"memory_auto_improve\", \
+             \"memory_lint\", \"memory_forget_sweep\", \"memory_feedback\",\n]\n",
+            command = quote(&bridge_command()),
+            url = DEFAULT_MCP_URL,
+            dir = quote(&strip_windows_verbatim_prefix(&data_dir.to_string_lossy())),
+        )
+    }
+
+    fn codex_entry(path: &Path) -> toml_edit::Table {
+        let doc: toml_edit::DocumentMut = fs::read_to_string(path).unwrap().parse().unwrap();
+        doc["mcp_servers"]["ai-memory"].as_table().unwrap().clone()
+    }
+
+    fn strings(item: &toml_edit::Item) -> Vec<String> {
+        item.as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn profile_leaves_the_tuned_codex_entry_byte_for_byte() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        let tuned = tuned_codex_entry(tmp.path());
+        fs::write(&path, &tuned).unwrap();
+
+        run(
+            &profile_config(tmp.path()),
+            apply_args(McpClient::Codex, &path),
+        )
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), tuned);
+        let backups = fs::read_dir(tmp.path()).unwrap().count();
+        assert_eq!(backups, 1, "a no-op must not leave a backup");
+    }
+
+    #[test]
+    fn profile_writes_the_codex_bridge_on_a_fresh_config() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+
+        run(
+            &profile_config(tmp.path()),
+            apply_args(McpClient::Codex, &path),
+        )
+        .unwrap();
+
+        let entry = codex_entry(&path);
+        assert_eq!(entry["command"].as_str().unwrap(), bridge_command());
+        let argv = strings(&entry["args"]);
+        assert_eq!(&argv[..2], ["mcp-bridge", "--no-session-id"]);
+        assert_eq!(argv[argv.len() - 2], "--data-dir");
+        assert_eq!(
+            entry["default_tools_approval_mode"].as_str(),
+            Some("approve")
+        );
+        assert_eq!(
+            strings(&entry["disabled_tools"]),
+            super::super::ownercode_profile::CODEX_DISABLED_TOOLS
+        );
+        assert!(entry.get("url").is_none() && entry.get("bearer_token_env_var").is_none());
+    }
+
+    #[test]
+    fn profile_converts_an_upstream_http_entry_and_keeps_foreign_keys() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        fs::write(
+            &path,
+            "[mcp_servers.other]\ncommand = \"other-server\"\n\n\
+             [mcp_servers.ai-memory]\nurl = \"http://127.0.0.1:49374/mcp\"\n\
+             bearer_token_env_var = \"AI_MEMORY_AUTH_TOKEN\"\nstartup_timeout_sec = 30\n\
+             disabled_tools = [\"memory_message_send\", \"memory_lint\"]\n",
+        )
+        .unwrap();
+
+        run(
+            &profile_config(tmp.path()),
+            apply_args(McpClient::Codex, &path),
+        )
+        .unwrap();
+
+        let doc: toml_edit::DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(
+            doc["mcp_servers"]["other"]["command"].as_str(),
+            Some("other-server")
+        );
+        let entry = codex_entry(&path);
+        assert!(entry.get("url").is_none() && entry.get("bearer_token_env_var").is_none());
+        assert_eq!(entry["startup_timeout_sec"].as_integer(), Some(30));
+        let disabled = strings(&entry["disabled_tools"]);
+        assert_eq!(&disabled[..2], ["memory_message_send", "memory_lint"]);
+        for tool in super::super::ownercode_profile::CODEX_DISABLED_TOOLS {
+            assert_eq!(
+                disabled.iter().filter(|have| *have == tool).count(),
+                1,
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_the_profile_codex_keeps_the_upstream_http_entry() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            ..Config::default()
+        };
+
+        run(&config, apply_args(McpClient::Codex, &path)).unwrap();
+
+        let entry = codex_entry(&path);
+        assert!(entry.get("url").is_some());
+        assert!(entry.get("command").is_none() && entry.get("disabled_tools").is_none());
+    }
+
+    #[test]
+    fn profile_refuses_to_wire_a_client_outside_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("settings.json");
+
+        let err = run(
+            &profile_config(tmp.path()),
+            apply_args(McpClient::GeminiCli, &path),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("refusing to wire gemini-cli"),
+            "{err}"
+        );
+        assert!(!path.exists(), "a refused client must not be written");
+
+        // Control: Cursor is in the profile.
+        let cursor = tmp.path().join("mcp.json");
+        run(
+            &profile_config(tmp.path()),
+            apply_args(McpClient::Cursor, &cursor),
+        )
+        .unwrap();
+        assert!(cursor.exists());
     }
 }
