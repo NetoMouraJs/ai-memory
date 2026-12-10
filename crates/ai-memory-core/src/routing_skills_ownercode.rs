@@ -273,12 +273,12 @@ mod tests {
     }
 
     // Fingerprints of the upstream files the variants were adapted from
-    // (v3.6.7). When an upstream merge changes one, this fails: review the
+    // (v3.7.4). When an upstream merge changes one, this fails: review the
     // upstream diff, carry what applies into the variant, then update the pin.
     #[test]
     fn upstream_sources_have_not_moved_since_the_variants_were_reviewed() {
         const REVIEWED: &[(&str, u64)] = &[
-            ("ai-memory-retrieval", 0x9789_1e87_64a8_4568),
+            ("ai-memory-retrieval", 0x0c97_1847_cb3b_5f08),
             ("ai-memory-handoff", 0xf1e5_9cbe_ed4e_5632),
             ("ai-memory-messaging", 0x10c3_292b_f6ba_7839),
             ("ai-memory-durable-pages", 0xe6b2_ca0f_a918_9887),

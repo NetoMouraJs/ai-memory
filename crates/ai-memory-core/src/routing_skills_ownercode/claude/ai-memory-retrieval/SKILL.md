@@ -25,7 +25,8 @@ Cursor lê esta pasta, mas não a segue.
 ## Ferramentas
 
 - `memory_query`: procura no projeto atual (sessões, notas, páginas consolidadas).
-- `memory_recent`: páginas mais recentes, para um "o que mudou".
+- `memory_recent`: páginas mais recentes, para um "o que mudou". Com `path_prefix` literal (ex.:
+  `sessions/`) lista só essa família de páginas; o filtro aplica-se antes do `limit`.
 - `memory_read_page`: corpo completo de uma página depois de um resultado da pesquisa (os
   resultados trazem só excertos). `max_chars` por omissão 12000; subir só se for preciso.
 - `memory_read_session_observations`: os prompts, ferramentas e paragens de uma sessão, por ordem.
