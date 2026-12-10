@@ -287,6 +287,15 @@ diag-would-write-grok-first-turn-handoff-rule = # Seria gravada a regra de hando
 diag-skills-profile-installs-only-with-agent = skills_profile = "{ $value0 }" só instala com --agent claude-code ou --agent agents
 diag-refusing-to-replace-skill-of-another-profile = recusando substituir `{ $value0 }` em { $value1 }: pertence a skills_profile = "{ $value2 }". Configure esse skills_profile no config.toml para atualizá-la, ou execute novamente com --force para fazer backup e substituí-la.
 diag-skill-profile = # Perfil de skills: { $value0 }{ "\u000A" }
+diag-profile-wires-only-refusing-to-wire = skills_profile = "{ $value0 }" só conecta { $value1 }; recusando conectar { $value2 }
+diag-profile-permissions-deny-updated = ✓ { $value0 } { $value1 } (permissions.deny para skills_profile = "{ $value2 }")
+diag-profile-install-instructions-writes-nothing = skills_profile = "{ $value0 }" mantém os arquivos de instruções e as skills à mão; install-instructions não escreve nada (use --print para ver o snippet)
+diag-profile-permissions-not-an-object = `permissions` existe no settings.json mas não é um objeto
+diag-profile-permissions-deny-not-an-array = `permissions.deny` existe no settings.json mas não é uma lista
+diag-profile-setup-web-unsupported = skills_profile = "{ $value0 }" não suporta setup --web; execute o setup sem essa opção
+diag-profile-setup-leaves-out-detected = skills_profile = "{ $value0 }" deixa de fora os detectados { $value1 }
+diag-profile-setup-skills-skipped = skills: ignoradas para { $value0 } com skills_profile; instale-as com install-skills --agent agents --target-dir <raiz das skills>
+diag-profile-upgrade-needs-fork-release = skills_profile = "{ $value0 }" precisa da release do próprio fork: defina AI_MEMORY_RELEASE_BASE_URL (ou release_base_url) para ela; sem isso o upgrade instalaria a release do upstream de { $value1 }
 diag-the-server-did-not-confirm-project-id = o servidor não confirmou a seleção por ID de projeto; atualize o servidor antes de iniciar
 diag-the-server-returned-a-different-managed-project = o servidor retornou um escopo de projeto gerenciado diferente; recusando iniciar
 diag-checkout-server-changed-before-resume = este checkout agora seleciona outro servidor; execute `ai-memory run` nele para vinculá-lo antes de retomar

@@ -293,6 +293,15 @@ diag-would-write-grok-first-turn-handoff-rule = # Would write Grok first-turn ha
 diag-skills-profile-installs-only-with-agent = skills_profile = "{ $value0 }" installs only with --agent claude-code or --agent agents
 diag-refusing-to-replace-skill-of-another-profile = refusing to replace `{ $value0 }` at { $value1 }: it belongs to skills_profile = "{ $value2 }". Set that skills_profile in config.toml to update it, or rerun with --force to back it up and replace it.
 diag-skill-profile = # Skill profile: { $value0 }{ "\u000A" }
+diag-profile-wires-only-refusing-to-wire = skills_profile = "{ $value0 }" wires only { $value1 }; refusing to wire { $value2 }
+diag-profile-permissions-deny-updated = ✓ { $value0 } { $value1 } (permissions.deny for skills_profile = "{ $value2 }")
+diag-profile-install-instructions-writes-nothing = skills_profile = "{ $value0 }" keeps instruction files and skills by hand; install-instructions writes nothing (use --print to see the snippet)
+diag-profile-permissions-not-an-object = `permissions` is present in settings.json but not an object
+diag-profile-permissions-deny-not-an-array = `permissions.deny` is present in settings.json but not an array
+diag-profile-setup-web-unsupported = skills_profile = "{ $value0 }" does not support setup --web; run setup without it
+diag-profile-setup-leaves-out-detected = skills_profile = "{ $value0 }" leaves out the detected { $value1 }
+diag-profile-setup-skills-skipped = skills: skipped for { $value0 } under skills_profile; install them with install-skills --agent agents --target-dir <skills root>
+diag-profile-upgrade-needs-fork-release = skills_profile = "{ $value0 }" needs the fork's own release: set AI_MEMORY_RELEASE_BASE_URL (or release_base_url) to it; without it upgrade would install the upstream release from { $value1 }
 diag-the-server-did-not-confirm-project-id = the server did not confirm project-ID selection; upgrade the server before launching
 diag-the-server-returned-a-different-managed-project = the server returned a different managed project scope; refusing to launch
 diag-checkout-server-changed-before-resume = this checkout now selects a different server; run `ai-memory run` there to link it before resuming

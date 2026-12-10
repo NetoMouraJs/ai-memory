@@ -575,6 +575,7 @@ cli-setup-wire-no-agent-none-name-one-with-agent-name = { "  " }- não configura
 cli-setup-wire-these-agents = { "  " }- configurar estes agentes:
 cli-setup-number-name-leave-it-to-its-enabled-ai-memory-plugin-which-carries-the-hooks = { "      " }{ $value0 }. { $value1 }: manter com seu plugin ai-memory habilitado ({ $value2 }), que fornece os hooks, a entrada MCP e as skills
 cli-setup-number-name-mcp-skills-why = { "      " }{ $value0 }. { $value1 }: { $value2 } + skills ({ $value3 })
+cli-setup-number-name-mcp-why = { "      " }{ $value0 }. { $value1 }: { $value2 } ({ $value3 })
 cli-setup-check-healthz-memory-status-and-doctor-read-only = { "  " }- verificar /healthz, memory_status e doctor (somente leitura)
 cli-setup-also-supported-not-in-this-plan-add-with-agent-name = Também compatíveis, fora deste plano (adicione com --agent <name>): { $value0 }
 cli-setup-nothing-was-changed-there-is-no-terminal-to-confirm-this-plan-on-re-run-ai-m = nada foi alterado: não há terminal para confirmar este plano. Execute `ai-memory setup --yes` novamente para aplicar.

@@ -242,7 +242,10 @@ log_level = "info"
 # "ownercode" installs the OwnerCode variants (six for Claude Code, two for
 # Codex/AGENTS roots), backs up each copy it replaces under
 # `<data_dir>/skill-backups/`, and refuses to replace another profile's copy
-# without --force. Env equivalent: `AI_MEMORY_SKILLS_PROFILE=ownercode`.
+# without --force. It also makes `setup`, `install-mcp` and `install-hooks`
+# wire only Claude Code, Codex and Cursor the OwnerCode way, and makes
+# `upgrade` require `release_base_url` (see FORK.md, `custom/setup-profile`).
+# Env equivalent: `AI_MEMORY_SKILLS_PROFILE=ownercode`.
 # skills_profile = "ownercode"
 
 # The first `ai-memory run <harness>` launch per harness, binary version and

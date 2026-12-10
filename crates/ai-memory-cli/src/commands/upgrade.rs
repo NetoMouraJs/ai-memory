@@ -67,6 +67,7 @@ type StagedAgentList = Vec<(String, AgentChoice)>;
 /// Run the `upgrade` subcommand.
 pub async fn run(config: &Config, config_path: Option<&Path>, args: UpgradeArgs) -> Result<()> {
     let i18n = &config.i18n;
+    ensure_profile_release_source(config)?;
     let exe = resolve_current_exe()?;
     ensure_supported_install(&exe)?;
 
@@ -413,6 +414,30 @@ fn is_writable_dir(path: &Path) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Fork (`custom/setup-profile`): under an install profile, `upgrade` only
+/// installs from an explicit `release_base_url`. The default source is the
+/// upstream repository, whose binary would replace the fork that provides
+/// the profile.
+///
+/// # Errors
+/// A profile is set and `release_base_url` is not.
+fn ensure_profile_release_source(config: &Config) -> Result<()> {
+    let explicit = config
+        .release_base_url
+        .as_deref()
+        .is_some_and(|url| !url.trim().is_empty());
+    if let Some(profile) = config.skills_profile
+        && !explicit
+    {
+        bail!(
+            "skills_profile = \"{}\" needs the fork's own release: set AI_MEMORY_RELEASE_BASE_URL (or release_base_url) to it; without it upgrade would install the upstream release from {}",
+            profile.name(),
+            RELEASE_OWNER_REPO
+        );
+    }
+    Ok(())
 }
 
 fn release_base_url(config: &Config) -> String {
@@ -2562,6 +2587,27 @@ mod tests {
         assert!(release_base_url(&config).contains("github.com/akitaonrails/ai-memory/releases"));
         config.release_base_url = Some(" http://127.0.0.1:9/releases ".into());
         assert_eq!(release_base_url(&config), "http://127.0.0.1:9/releases");
+    }
+
+    #[test]
+    fn profile_refuses_the_upstream_release_source() {
+        use ai_memory_core::routing_skills_ownercode::SkillsProfile;
+
+        // Control: without a profile the upstream default stays allowed.
+        let mut config = Config::default();
+        assert!(ensure_profile_release_source(&config).is_ok());
+
+        config.skills_profile = Some(SkillsProfile::Ownercode);
+        let err = ensure_profile_release_source(&config).unwrap_err();
+        assert!(
+            err.to_string().contains("AI_MEMORY_RELEASE_BASE_URL"),
+            "{err}"
+        );
+        config.release_base_url = Some("   ".into());
+        assert!(ensure_profile_release_source(&config).is_err());
+
+        config.release_base_url = Some("http://127.0.0.1:9".into());
+        assert!(ensure_profile_release_source(&config).is_ok());
     }
 
     #[tokio::test]

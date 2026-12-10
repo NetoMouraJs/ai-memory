@@ -111,6 +111,9 @@ struct AgentPlan {
     /// The ai-memory marketplace plugin is enabled for this agent: it carries
     /// the hooks, MCP entry and skills, so setup writes none of them (#1166).
     plugin: bool,
+    /// Fork (`custom/setup-profile`): the install profile leaves this agent's
+    /// skills to `install-skills`, so setup neither installs nor lists them.
+    skills_skipped: bool,
 }
 
 /// The evidence detection found an agent by, shown in the plan so the
@@ -141,6 +144,7 @@ impl AgentPlan {
             mcp: install_hooks::mcp_client_for_agent(agent),
             skills: skills_for(agent),
             plugin: false,
+            skills_skipped: false,
         }
     }
 
@@ -166,9 +170,18 @@ impl AgentPlan {
     fn wiring(&self) -> &'static str {
         match (self.plugin, self.mcp.is_some()) {
             (true, _) => "plugin",
+            (false, true) if self.skills_skipped => "mcp+hooks",
             (false, true) => "mcp+hooks+skills",
+            (false, false) if self.skills_skipped => "hooks",
             (false, false) => "hooks+skills",
         }
+    }
+
+    /// Fork (`custom/setup-profile`): [`Self::detect`], with the skills left
+    /// out for every agent but Claude Code when an install profile is set.
+    fn under_profile(mut self, profiled: bool) -> Self {
+        self.skills_skipped = profiled && self.skills != InstallSkillsAgent::ClaudeCode;
+        self
     }
 }
 
@@ -270,6 +283,18 @@ pub async fn run(config: &Config, args: SetupArgs, config_path: Option<&Path>) -
             .map(|agent| (agent, None))
             .collect()
     };
+    let agents = match config.skills_profile {
+        Some(profile) => {
+            if args.web {
+                bail!(
+                    "skills_profile = \"{}\" does not support setup --web; run setup without it",
+                    profile.name()
+                );
+            }
+            profile_agents(i18n, profile, agents, args.agents.is_empty(), &home)?
+        }
+        None => agents,
+    };
     let service = if args.no_service {
         ServicePlan::Skip("skipped (--no-service)".to_owned())
     } else {
@@ -297,7 +322,10 @@ pub async fn run(config: &Config, args: SetupArgs, config_path: Option<&Path>) -
         service,
         agents: agents
             .into_iter()
-            .map(|(agent, found)| AgentPlan::detect(agent, found, &home, &env))
+            .map(|(agent, found)| {
+                AgentPlan::detect(agent, found, &home, &env)
+                    .under_profile(config.skills_profile.is_some())
+            })
             .collect(),
         detected: args.agents.is_empty(),
     };
@@ -621,7 +649,11 @@ fn print_plan(i18n: &ai_memory_core::i18n::Localizer, plan: &SetupPlan) {
         println!(
             "{}",
             i18n.format(
-                "cli-setup-number-name-mcp-skills-why",
+                if agent.skills_skipped {
+                    "cli-setup-number-name-mcp-why"
+                } else {
+                    "cli-setup-number-name-mcp-skills-why"
+                },
                 &[
                     ("value0", format!("{}", number)),
                     ("value1", name.to_string()),
@@ -785,6 +817,56 @@ fn plan_document(plan: &SetupPlan) -> PlanDocument {
         checks: ["healthz", "memory_status", "doctor"],
         first_question: FIRST_QUESTION,
     }
+}
+
+/// Fork (`custom/setup-profile`): the agents `setup` plans under the install
+/// profile. Named agents must all belong to it. Detected agents outside it
+/// are left out with a note, and Cursor, which detection does not look for,
+/// is added when `~/.cursor` exists.
+///
+/// # Errors
+/// A named agent is outside the profile.
+fn profile_agents(
+    i18n: &ai_memory_core::i18n::Localizer,
+    profile: ai_memory_core::routing_skills_ownercode::SkillsProfile,
+    agents: Vec<(AgentChoice, Option<Found>)>,
+    detected: bool,
+    home: &Path,
+) -> Result<Vec<(AgentChoice, Option<Found>)>> {
+    use super::ownercode_profile::{PROFILE_AGENTS, agent_allowed, ensure_agent};
+
+    if !detected {
+        for (agent, _) in &agents {
+            ensure_agent(profile, *agent)?;
+        }
+        return Ok(agents);
+    }
+    let (mut kept, left): (Vec<_>, Vec<_>) = agents
+        .into_iter()
+        .partition(|(agent, _)| agent_allowed(*agent));
+    if !left.is_empty() {
+        let names: Vec<&str> = left
+            .iter()
+            .map(|(agent, _)| agent.kind().as_str())
+            .collect();
+        println!(
+            "{}",
+            crate::localization::diagnostic(
+                i18n,
+                format!(
+                    "skills_profile = \"{}\" leaves out the detected {}",
+                    super::show::terminal_text(profile.name()),
+                    super::show::terminal_text(&names.join(", "))
+                )
+            )
+        );
+    }
+    let cursor_dir = home.join(".cursor");
+    if !kept.iter().any(|(agent, _)| *agent == AgentChoice::Cursor) && cursor_dir.is_dir() {
+        kept.push((AgentChoice::Cursor, Some(Found::ConfigDir(cursor_dir))));
+    }
+    kept.sort_by_key(|(agent, _)| PROFILE_AGENTS.iter().position(|wired| wired == agent));
+    Ok(kept)
 }
 
 /// The closing line once every step passed: restart the wired agents, then
@@ -1086,7 +1168,21 @@ fn wire_agent(
         Err(error) => problems.push(format!("skipped install-mcp and install-hooks: {error:#}")),
     }
     let skills_key = format!("{:?}", plan.skills);
-    if skills_done.insert(skills_key) {
+    if plan.skills_skipped {
+        // Fork (`custom/setup-profile`): the profile's Codex skills go to the
+        // root Codex is configured to read, which `setup` does not know; the
+        // shared `~/.agents/skills` would only duplicate them.
+        println!(
+            "{}",
+            crate::localization::diagnostic(
+                i18n,
+                format!(
+                    "skills: skipped for {} under skills_profile; install them with install-skills --agent agents --target-dir <skills root>",
+                    super::show::terminal_text(plan.agent.kind().as_str())
+                )
+            )
+        );
+    } else if skills_done.insert(skills_key) {
         let args = InstallSkillsArgs {
             scope: InstallSkillsScope::Global,
             agent: plan.skills,
@@ -2220,5 +2316,97 @@ mod tests {
             );
             assert_eq!(unit.path.exists(), existing);
         }
+    }
+}
+
+// --- Fork: `custom/setup-profile` -------------------------------------------
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use ai_memory_core::routing_skills_ownercode::SkillsProfile;
+
+    const PROFILE: SkillsProfile = SkillsProfile::Ownercode;
+
+    fn detected(agents: &[AgentChoice]) -> Vec<(AgentChoice, Option<Found>)> {
+        agents
+            .iter()
+            .map(|agent| (*agent, Some(Found::ConfigDir(PathBuf::from("found")))))
+            .collect()
+    }
+
+    fn names(agents: &[(AgentChoice, Option<Found>)]) -> Vec<AgentChoice> {
+        agents.iter().map(|(agent, _)| *agent).collect()
+    }
+
+    #[test]
+    fn detected_agents_outside_the_profile_are_left_out_and_cursor_added() {
+        let i18n = Config::default().i18n;
+        let home = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(home.path().join(".cursor")).unwrap();
+        let found = detected(&[
+            AgentChoice::GeminiCli,
+            AgentChoice::Codex,
+            AgentChoice::CopilotCli,
+            AgentChoice::ClaudeCode,
+        ]);
+
+        let planned = profile_agents(&i18n, PROFILE, found, true, home.path()).unwrap();
+
+        assert_eq!(
+            names(&planned),
+            [
+                AgentChoice::ClaudeCode,
+                AgentChoice::Codex,
+                AgentChoice::Cursor
+            ]
+        );
+    }
+
+    #[test]
+    fn cursor_is_not_added_without_its_config_dir() {
+        let i18n = Config::default().i18n;
+        let home = tempfile::TempDir::new().unwrap();
+        let planned = profile_agents(
+            &i18n,
+            PROFILE,
+            detected(&[AgentChoice::ClaudeCode]),
+            true,
+            home.path(),
+        )
+        .unwrap();
+        assert_eq!(names(&planned), [AgentChoice::ClaudeCode]);
+    }
+
+    #[test]
+    fn a_named_agent_outside_the_profile_is_refused() {
+        let i18n = Config::default().i18n;
+        let home = tempfile::TempDir::new().unwrap();
+        let named = vec![
+            (AgentChoice::ClaudeCode, None),
+            (AgentChoice::GeminiCli, None),
+        ];
+        let err = profile_agents(&i18n, PROFILE, named, false, home.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("refusing to wire gemini-cli"),
+            "{err}"
+        );
+
+        // Control: naming only profile agents plans exactly those.
+        let named = vec![(AgentChoice::Codex, None)];
+        let planned = profile_agents(&i18n, PROFILE, named, false, home.path()).unwrap();
+        assert_eq!(names(&planned), [AgentChoice::Codex]);
+    }
+
+    #[test]
+    fn the_plan_lists_skills_only_where_setup_installs_them() {
+        let wiring = |agent, profiled| AgentPlan::new(agent, None).under_profile(profiled).wiring();
+
+        assert_eq!(wiring(AgentChoice::ClaudeCode, true), "mcp+hooks+skills");
+        assert_eq!(wiring(AgentChoice::Codex, true), "mcp+hooks");
+        assert_eq!(wiring(AgentChoice::Cursor, true), "mcp+hooks");
+        // Control: without the profile every agent keeps its skills.
+        assert_eq!(wiring(AgentChoice::Codex, false), "mcp+hooks+skills");
+        assert_eq!(wiring(AgentChoice::Cursor, false), "mcp+hooks+skills");
     }
 }

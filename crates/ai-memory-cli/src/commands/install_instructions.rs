@@ -44,6 +44,16 @@ const LEGACY_ORPHAN_TAIL_CRLF: &str =
 /// existing file isn't valid UTF-8.
 pub fn run(config: &Config, args: InstallInstructionsArgs) -> Result<()> {
     let i18n = &config.i18n;
+    // Fork (`custom/setup-profile`): under an install profile the instruction
+    // files and skills are curated by hand; printing stays available.
+    if let Some(profile) = config.skills_profile
+        && !args.print
+    {
+        anyhow::bail!(
+            "skills_profile = \"{}\" keeps instruction files and skills by hand; install-instructions writes nothing (use --print to see the snippet)",
+            profile.name()
+        );
+    }
     run_inner(i18n, args, &config.runtime_env, true)
 }
 

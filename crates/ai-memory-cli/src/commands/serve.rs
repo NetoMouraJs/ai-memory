@@ -1549,6 +1549,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         .with_sanitizer(sanitizer.clone())
         .with_trusted_proxy_identity(trusted_proxy_identity_enabled(&config.auth))
         .with_per_user_slots(config.slots.per_user)
+        .with_install_profile(config.skills_profile.map(|profile| profile.name()))
         .with_profile(config.profile.clone())
         .with_answer_context_budget(config.query_answer.max_context_tokens)
         .with_default_limit(config.retrieval.default_result_limit)
