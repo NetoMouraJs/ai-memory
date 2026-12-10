@@ -9,8 +9,8 @@
 - `memory_handoff_begin` só no Claude e só quando o utilizador pede para guardar o contexto da
   próxima sessão. Nunca no fim de um turno por iniciativa própria.
 - `memory_handoff_accept` consome o handoff (uso único): só no Claude, para retomar a pedido.
-  O Codex, o Cursor e os workers do Onetho/Alethe não criam, não aceitam nem cancelam handoffs;
-  podem listá-los (`memory_handoff_list`).
+  O Codex, o Cursor, o Grok e os workers do Onetho/Alethe não criam, não aceitam nem cancelam
+  handoffs; podem listá-los (`memory_handoff_list`).
 - Depois de uma compactação, a âncora e as observações só existem se o checkout tiver marker (a
   captura está em allowlist). Com marker, seguir a âncora ou `memory_read_session_observations`
   como acima. Sem marker, re-situar pelo README da task, pelo `plan.md` e pela conversa.
