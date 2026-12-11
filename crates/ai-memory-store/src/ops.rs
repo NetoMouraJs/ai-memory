@@ -6626,11 +6626,17 @@ fn expire_same_cwd_auto_handoffs(
     keep: Option<&HandoffId>,
     now: i64,
 ) -> StoreResult<()> {
+    // Preserve the original cwd for display. Only drive and UNC paths get
+    // SQLite's ASCII-only NOCASE comparison, matching the reader on any host.
+    let windows_cwd = cwd
+        .map(crate::reader::normalize_cwd)
+        .filter(|path| crate::reader::is_windows_style_path(path));
     let expired = conn.execute(
         "UPDATE handoffs SET state = 'expired' \
          WHERE workspace_id = ?1 AND project_id = ?2 \
            AND state = 'open' AND from_session_id IS NOT NULL AND manual = 0 \
-           AND (cwd = ?3 OR (cwd IS NULL AND ?3 IS NULL)) \
+           AND (cwd IS ?3 OR (?7 IS NOT NULL AND \
+                rtrim(replace(cwd, '\\', '/'), '/') = ?7 COLLATE NOCASE)) \
            AND owner_user IS ?4 AND id IS NOT ?5 \
            AND (from_session_id IS ?6 OR NOT EXISTS ( \
                SELECT 1 FROM sessions s \
@@ -6641,7 +6647,8 @@ fn expire_same_cwd_auto_handoffs(
             cwd,
             h.owner_user.as_deref(),
             keep.map(HandoffId::as_bytes),
-            h.from_session_id.as_ref().map(|s| &s.as_bytes()[..])
+            h.from_session_id.as_ref().map(|s| &s.as_bytes()[..]),
+            windows_cwd.as_deref()
         ],
     )?;
     if expired > 0 {
@@ -9956,8 +9963,15 @@ fn reresolve_links_naming_renamed_workspace_in_tx(
 /// that name the workspace in the same transaction. The on-disk dir is keyed by
 /// UUID, so nothing moves. Mirrors [`rename_project`].
 ///
+/// The `default` workspace is refused, as `validate_project_rename` refuses a
+/// profile project: hook capture for a checkout without a workspace marker, the
+/// global preferences scope and the profiles all find it by that name, so a
+/// renamed `default` would leave them behind while the next capture recreated
+/// it empty (#2811). Another workspace may still take the name when it is free.
+///
 /// # Errors
-/// [`StoreError::InvalidWorkspaceName`] on an empty / `/`-containing name;
+/// [`StoreError::InvalidWorkspaceName`] on an empty / `/`-containing name, or
+/// when the workspace is `default`;
 /// [`StoreError::WorkspaceNameTaken`] on a `UNIQUE(name)` collision;
 /// [`StoreError::NotFound`] when the workspace vanished (race with delete).
 pub fn rename_workspace(
@@ -9989,6 +10003,12 @@ pub fn rename_workspace(
                 "workspace id {workspace_id} no longer exists (race with delete)"
             ))
         })?;
+    if current == ai_memory_core::DEFAULT_WORKSPACE_NAME {
+        return Err(StoreError::InvalidWorkspaceName(format!(
+            "the {current} workspace cannot be renamed: hook capture, global preferences \
+             and profiles find it by that name"
+        )));
+    }
     let rows = tx.execute(
         "UPDATE workspaces SET name = ?1 WHERE id = ?2",
         params![trimmed, workspace_id.as_bytes()],
@@ -11906,7 +11926,8 @@ pub(crate) mod tests {
 
     #[test]
     fn rename_workspace_updates_name_and_rejects_collision() {
-        let (_tmp, mut conn, ws, _proj) = fresh_db();
+        let (_tmp, mut conn, _default_ws, _proj) = fresh_db();
+        let ws = get_or_create_workspace(&mut conn, "team").unwrap();
         get_or_create_workspace(&mut conn, "taken").unwrap();
 
         rename_workspace(&mut conn, &ws, "renamed").unwrap();
@@ -11927,6 +11948,28 @@ pub(crate) mod tests {
             rename_workspace(&mut conn, &ws, "   ").unwrap_err(),
             StoreError::InvalidWorkspaceName(_)
         ));
+    }
+
+    /// Hook capture, the global preferences scope and the profiles find the
+    /// default workspace by name, so renaming it would strand them (#2811).
+    #[test]
+    fn rename_workspace_refuses_the_default_workspace() {
+        let (_tmp, mut conn, default_ws, _scratch) = fresh_db();
+        let team = get_or_create_workspace(&mut conn, "team").unwrap();
+
+        let refused = rename_workspace(&mut conn, &default_ws, "home");
+        assert!(matches!(refused, Err(StoreError::InvalidWorkspaceName(_))));
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM workspaces WHERE id = ?1",
+                rusqlite::params![default_ws.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, "default", "a refused rename leaves the name alone");
+
+        // Control: any other workspace still renames.
+        rename_workspace(&mut conn, &team, "crew").unwrap();
     }
 
     #[test]
@@ -11995,7 +12038,9 @@ pub(crate) mod tests {
     }
 
     /// Before #1042 a `[[_global:path]]` row stored no workspace, and the
-    /// reserved project resolves in the workspace named `default`.
+    /// reserved project resolves in the workspace named `default`, which can no
+    /// longer be renamed (#2811). An install that renamed it before can still
+    /// rename it back.
     #[test]
     fn rename_workspace_reresolves_legacy_global_links() {
         let (_tmp, mut conn, default_ws, _scratch) = fresh_db();
@@ -12035,12 +12080,19 @@ pub(crate) mod tests {
         };
         assert_eq!(edge(&conn), Some(target_id));
 
-        rename_workspace(&mut conn, &default_ws, "home").unwrap();
-        assert_eq!(
-            edge(&conn),
-            None,
-            "a legacy _global link must go unresolved once default is renamed"
-        );
+        // What a rename of `default` by an earlier release left behind: the
+        // workspace under another name and the legacy edge unresolved.
+        conn.execute(
+            "UPDATE workspaces SET name = 'home' WHERE id = ?1",
+            params![default_ws.as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE links SET to_page_id = NULL WHERE from_page_id = ?1",
+            params![source_id.as_bytes()],
+        )
+        .unwrap();
+        assert_eq!(edge(&conn), None);
 
         rename_workspace(&mut conn, &default_ws, "default").unwrap();
         assert_eq!(
@@ -17177,6 +17229,49 @@ pub(crate) mod tests {
                 reader_says_substantive, writer_says_substantive,
                 "{kind:?}: reader and writer classify the same single-row session differently"
             );
+        }
+    }
+
+    #[test]
+    fn automatic_handoffs_supersede_only_the_same_normalized_directory() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let insert = |conn: &mut Connection, cwd: &str| {
+            let session = ended_session(conn, ws, proj);
+            insert_handoff(
+                conn,
+                &NewHandoff {
+                    workspace_id: ws,
+                    project_id: proj,
+                    from_session_id: Some(session),
+                    from_agent: AgentKind::ClaudeCode,
+                    to_agent: None,
+                    cwd: Some(cwd.into()),
+                    summary: "continue".into(),
+                    open_questions: vec![],
+                    next_steps: vec![],
+                    files_touched: vec![],
+                    owner_user: None,
+                },
+            )
+            .unwrap()
+        };
+        for (first, next, expected) in [
+            (r"C:\Work\Repo", "c:/work/repo", "expired"),
+            (r"\\Host\Share\Repo", "//host/share/repo", "expired"),
+            ("/Work/Repo", "/work/repo", "open"),
+            (r"D:\Repo", "d:/repo/sub", "open"),
+            (r"E:\Repo", "e:/repo-next", "open"),
+        ] {
+            let id = insert(&mut conn, first);
+            insert(&mut conn, next);
+            let state: String = conn
+                .query_row(
+                    "SELECT state FROM handoffs WHERE id = ?1",
+                    params![id.as_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(state, expected, "{first} followed by {next}");
         }
     }
 
