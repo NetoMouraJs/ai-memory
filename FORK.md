@@ -147,3 +147,20 @@ upstream behaviour everywhere.
 `install_hooks.rs`; the profile tests (`profile_tests` in `install_mcp.rs`,
 `install_hooks.rs` and `setup.rs`) fail when the upstream shapes they rely on
 move.
+
+## Upstream sync log
+
+- **2026-12-11** — `sync/upstream-unreleased` merged `upstream/main`
+  (`c1966f80c`) onto fork `main` (`c267f4fbb`); previous merge-base
+  `6f5757cac` (v3.7.4). Sole content conflict:
+  `crates/ai-memory-cli/src/commands/hook.rs` — kept `InjectLevel` /
+  session role+label and took upstream `RuntimeEnv` / query-suffix wiring.
+  `routing_skills/` unchanged (fingerprints still pin v3.7.4). Profile
+  checklist green: fingerprints, `profile_tests`, upgrade release-source
+  refusal, `memory_install_self_routing` under install profile, inject-none
+  front-door. `fmt --check` and clippy (`-D warnings`) on
+  `ai-memory-cli` / `ai-memory-mcp` / `ai-memory-core` green. Broader
+  `cargo test` on those crates: Antigravity hook failures under parallel
+  load re-ran green serially (61/61 `antigravity_`);
+  `shell_home_route_runtime_fixture_agrees` needs `sh` on PATH (local
+  Windows residual, not a sync regression). `release/3.8` not included.
